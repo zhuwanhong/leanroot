@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/statfs.h>
 #include <unistd.h>
 
 static char *dupstr(const char *s) {
@@ -105,6 +106,8 @@ static int set_sbro(unsigned sb, int ro) {
 /* 所有活着的表（会话最初那张、unshare 抄出来的）：传播要跨命名空间挨个看 */
 static lr_mnttab_t *g_tabs;
 static unsigned long long g_serial;
+static uint64_t g_next_uniq_id = 1;
+static uint64_t next_uniq_id(void) { return __atomic_fetch_add(&g_next_uniq_id, 1, __ATOMIC_RELAXED); }
 static void tab_register(lr_mnttab_t *m) {
   m->serial = ++g_serial;
   m->next_tab = g_tabs;
@@ -181,14 +184,18 @@ int lr_mnt_init(lr_mnttab_t *m, lr_pathcfg_t *cfg) {
   if (n) memcpy(cfg->binds, old, n * sizeof *old);
   cfg->nbind = n;
   m->next_id = 1;
+  m->root_uniq_id = next_uniq_id();
   for (size_t i = 0; i < n; i++) {
     m->info[i] = (lr_mntinfo_t){0};
     m->info[i].id = m->next_id++;
     m->info[i].kind = LR_MNT_APP;
     m->info[i].sb = m->info[i].id; /* -b 来的：各是各的文件系统 */
+    m->info[i].uniq_id = next_uniq_id();
+    if (cfg->binds[i].readonly) m->info[i].flags |= LR_MF_RDONLY;
   }
   for (size_t i = 0; i < n; i++) m->info[i].parent = cover_of(m, cfg->binds[i].guest, (long)i);
   m->gen = 1;
+  recompute_enforce(m);
   tab_register(m);
   return 0;
 }
@@ -206,7 +213,7 @@ static void drop_strings(lr_mnttab_t *m, size_t i) {
 
 /* 一层的可选项填进 info（字符串抄一份、tmpfs 另拿一个引用）。失败 -1（已经填的都放掉）。 */
 static int fill_info(lr_mntinfo_t *in, unsigned id, unsigned parent, int kind, const lr_mntopt_t *opt) {
-  *in = (lr_mntinfo_t){ id, parent, kind, NULL, 0, NULL, NULL, NULL, 0, {0, 0, 0}, NULL };
+  *in = (lr_mntinfo_t){ id, parent, kind, NULL, 0, NULL, NULL, NULL, 0, {0, 0, 0}, NULL, next_uniq_id() };
   if (!opt) return 0;
   in->flags = opt->flags & (LR_MF_ALL | LR_MF_LOCKS); /* 锁住的那几位跟着走（bind、抄、传播；mount(2) 给进来的先 & 过 LR_MF_ALL） */
   in->sb = opt->sb;
@@ -257,7 +264,7 @@ static long add_entry(lr_mnttab_t *m, const char *guest, const char *host, int k
   size_t i = m->cfg->nbind;
   if (fill_info(&m->info[i], m->next_id, parent, kind, opt) != 0) { free(g); free(h); return -1; }
   m->next_id++;
-  m->cfg->binds[i] = (lr_binding_t){ h, g, strlen(h), strlen(g), 0, NULL };
+  m->cfg->binds[i] = (lr_binding_t){ h, g, strlen(h), strlen(g), 0, NULL, 0 };
   m->cfg->nbind++;
   m->gen++;
   recompute_enforce(m);
@@ -389,7 +396,7 @@ int lr_mnt_copy_under(lr_mnttab_t *m, const char *src, const char *dst, long top
       return -1;
     }
     m->next_id++;
-    m->cfg->binds[at] = (lr_binding_t){ h, g, strlen(h), strlen(g), 0, NULL };
+    m->cfg->binds[at] = (lr_binding_t){ h, g, strlen(h), strlen(g), 0, NULL, 0 };
     m->cfg->nbind++;
     from[k] = m->info[i].id;
     to[k] = m->info[at].id;
@@ -992,6 +999,7 @@ lr_mntns_t *lr_mntns_clone(const lr_mnttab_t *src, struct lr_userns *uowner) {
   size_t cnt = src->cfg->nbind;
   if (grow(m, cnt + 16) != 0) goto bad;
   m->next_id = src->next_id;
+  m->root_uniq_id = next_uniq_id();
   m->gen = 1;
   m->root_flags = src->root_flags;
   m->root_prop = src->root_prop; /* 传播属性照抄：shared 的那几层跟原来的同组（同一个用户命名空间里内核也是这样） */
@@ -1005,12 +1013,13 @@ lr_mntns_t *lr_mntns_clone(const lr_mnttab_t *src, struct lr_userns *uowner) {
     if (o->kind == LR_MNT_APP) {
       n->cfg.binds[i] = *b; /* 字符串归 cli，照指 */
       m->info[i] = *o;
+      m->info[i].uniq_id = next_uniq_id();
     } else {
       char *g = dupstr(b->guest), *h = dupstr(b->host);
       lr_mntopt_t opt = { o->tmp, o->flags, o->fstype, o->source, o->src_guest, o->sb, o->prop };
       if (!g || !h || fill_info(&m->info[i], o->id, o->parent, o->kind, &opt) != 0) { free(g); free(h); goto bad; }
       if (o->hguest && !(m->info[i].hguest = dupstr(o->hguest))) { free(g); free(h); goto bad; }
-      n->cfg.binds[i] = (lr_binding_t){ h, g, b->host_len, b->guest_len, b->no_deref, b->pidview };
+      n->cfg.binds[i] = (lr_binding_t){ h, g, b->host_len, b->guest_len, b->no_deref, b->pidview, b->readonly };
     }
     n->cfg.nbind = i + 1;
     if (cross) m->info[i].flags = lock_bits(m->info[i].flags, 1), m->info[i].prop = to_slave(m->info[i].prop);
@@ -1234,7 +1243,7 @@ char *lr_mnt_render(const lr_mnttab_t *m, const char *root, const char *base, in
   }
   for (size_t i = 0; i < m->cfg->nbind; i++) {
     const lr_mntinfo_t *in = &m->info[i];
-    if (in->kind == LR_MNT_APP) continue; /* App 的在 base 里（它想列哪几个是它定的） */
+    if (in->kind == LR_MNT_APP && !(in->flags & LR_MF_RDONLY)) continue; /* App 的在 base 里（它想列哪几个是它定的） */
     const char *v = in_view(root, g_of(m, i)); /* 看不见的那几层照列（内核也列），挂载点照真的那个 */
     if (!v) continue;
     const char *src, *type;
@@ -1355,6 +1364,454 @@ char *lr_fsroot_to_session(const lr_fsroot_t *f, const char *vpath) {
   memcpy(p, f->root, a);
   memcpy(p + a, vpath, b + 1);
   return p;
+}
+
+/* ── Unique mount IDs, mount_setattr, detached trees, statmount/listmount ── */
+
+void lr_mnt_cover_uniq(const lr_mnttab_t *m, const char *guest, uint64_t *uniq_id, uint32_t *old_id) {
+  unsigned id = cover_of(m, guest, -1);
+  if (id == 0) {
+    if (uniq_id) *uniq_id = m->root_uniq_id;
+    if (old_id) *old_id = 1u;
+    return;
+  }
+  long idx = index_of_id(m, id);
+  if (idx < 0) {
+    if (uniq_id) *uniq_id = m->root_uniq_id;
+    if (old_id) *old_id = 1u;
+    return;
+  }
+  if (uniq_id) *uniq_id = m->info[idx].uniq_id;
+  if (old_id) *old_id = 1000u + m->info[idx].id;
+}
+
+static int valid_prop_type(unsigned long prop_type) {
+  return prop_type == 0 || prop_type == LR_MS_UNBINDABLE_ || prop_type == LR_MS_PRIVATE_ ||
+         prop_type == LR_MS_SLAVE_ || prop_type == LR_MS_SHARED_;
+}
+
+static unsigned long compute_attr_flags(unsigned long cur, unsigned long set_flags, unsigned long clr_flags,
+                                        int has_atime, unsigned long atime_flag) {
+  unsigned long nf = (cur & LR_MF_ALL) & ~(clr_flags & LR_MF_ALL);
+  nf |= (set_flags & LR_MF_ALL);
+  if (has_atime) {
+    nf &= ~(LR_MF_NOATIME | LR_MF_RELATIME | LR_MF_STRICTATIME);
+    nf |= (atime_flag & (LR_MF_NOATIME | LR_MF_RELATIME | LR_MF_STRICTATIME));
+  }
+  return nf;
+}
+
+int lr_mnt_setattr(lr_mnttab_t *m, const char *guest, unsigned long set_flags, unsigned long clr_flags,
+                   int has_atime, unsigned long atime_flag, unsigned long prop_type, int rec,
+                   const lr_mnt_use_t *uses, size_t nuses) {
+  if (!m || !guest || !valid_prop_type(prop_type)) return -EINVAL;
+  long top = lr_mnt_top(m, guest);
+  unsigned root_id = top >= 0 ? m->info[top].id : cover_of(m, guest, -1);
+  long ridx = root_id ? index_of_id(m, root_id) : -1;
+  size_t n = m->cfg->nbind;
+  unsigned *ids = malloc(sizeof *ids * (n + 1));
+  unsigned char *mark = calloc(n ? n : 1, 1);
+  if (!ids || !mark) { free(ids); free(mark); return -ENOMEM; }
+  size_t k = 0;
+  ids[k++] = root_id;
+  if (rec) {
+    if (ridx >= 0) mark_subtree(m, ridx, mark);
+    for (size_t i = 0; i < n; i++)
+      if ((ridx >= 0 ? mark[i] : 1) && m->info[i].id != root_id) ids[k++] = m->info[i].id;
+  }
+  /* Phase 1: validate locked flags and active writers before mutating any mount. */
+  int rc = 0;
+  for (size_t i = 0; i < k && !rc; i++) {
+    unsigned tid = ids[i];
+    unsigned long cur = l_mflags(m, tid);
+    unsigned long nf = compute_attr_flags(cur, set_flags, clr_flags, has_atime, atime_flag);
+    if (!locked_flags_ok(cur, nf)) { rc = -EPERM; break; }
+    if ((nf & LR_MF_RDONLY) && !(cur & LR_MF_RDONLY) && !l_sbro(m, tid)) {
+      for (size_t j = 0; j < nuses; j++) {
+        if (uses[j].writer && uses[j].ns == m->serial && uses[j].id == tid) { rc = -EBUSY; break; }
+      }
+    }
+  }
+  /* Phase 2: apply new mount flags and optional propagation update. */
+  if (!rc) {
+    for (size_t i = 0; i < k; i++) {
+      unsigned tid = ids[i];
+      unsigned long cur = l_mflags(m, tid);
+      unsigned long nf = compute_attr_flags(cur, set_flags, clr_flags, has_atime, atime_flag);
+      if (tid == 0) m->root_flags = (nf & LR_MF_ALL) | (m->root_flags & LR_MF_LOCKS);
+      else {
+        long idx = index_of_id(m, tid);
+        if (idx >= 0) m->info[idx].flags = (nf & LR_MF_ALL) | (m->info[idx].flags & LR_MF_LOCKS);
+      }
+      if (prop_type) change_one(m, tid, prop_type);
+    }
+    m->gen++;
+    recompute_enforce(m);
+  }
+  free(ids);
+  free(mark);
+  return rc;
+}
+
+static void free_opt_copies(lr_mntopt_t *o) {
+  free((char *)o->fstype);
+  free((char *)o->source);
+  free((char *)o->src_guest);
+  lr_tmpfs_unref(o->tmp);
+  memset(o, 0, sizeof *o);
+}
+
+static int dup_opt(lr_mntopt_t *dst, const lr_mntopt_t *src) {
+  memset(dst, 0, sizeof *dst);
+  if (!src) return 0;
+  dst->flags = src->flags;
+  dst->sb = src->sb;
+  dst->prop = src->prop;
+  if (src->fstype && !(dst->fstype = dupstr(src->fstype))) goto bad;
+  if (src->source && !(dst->source = dupstr(src->source))) goto bad;
+  if (src->src_guest && !(dst->src_guest = dupstr(src->src_guest))) goto bad;
+  if (src->tmp) { dst->tmp = src->tmp; src->tmp->refs++; }
+  return 0;
+bad:
+  free_opt_copies(dst);
+  return -1;
+}
+
+void lr_mnt_tree_free(lr_mnt_tree_t *tr) {
+  if (!tr) return;
+  for (size_t i = 0; i < tr->n; i++) {
+    free(tr->nodes[i].rel);
+    free(tr->nodes[i].host);
+    free_opt_copies(&tr->nodes[i].opt);
+  }
+  free(tr->nodes);
+  free(tr);
+}
+
+lr_mnt_tree_t *lr_mnt_tree_new_single(const char *host, int kind, const lr_mntopt_t *opt, int is_dir) {
+  lr_mnt_tree_t *tr = calloc(1, sizeof *tr);
+  if (!tr) return NULL;
+  tr->nodes = calloc(1, sizeof *tr->nodes);
+  if (!tr->nodes) { free(tr); return NULL; }
+  tr->n = 1;
+  tr->nodes[0].rel = dupstr("");
+  tr->nodes[0].host = dupstr(host);
+  tr->nodes[0].kind = kind;
+  tr->nodes[0].parent = -1;
+  tr->nodes[0].is_dir = is_dir;
+  if (!tr->nodes[0].rel || !tr->nodes[0].host || dup_opt(&tr->nodes[0].opt, opt) != 0) {
+    lr_mnt_tree_free(tr);
+    return NULL;
+  }
+  return tr;
+}
+
+lr_mnt_tree_t *lr_mnt_tree_clone(const lr_mnttab_t *m, const char *session_src, const char *host_src,
+                                 int rec, int is_dir, int *err) {
+  if (err) *err = 0;
+  if (!m || !session_src || !host_src) { if (err) *err = -EINVAL; return NULL; }
+  lr_mprop_t sprop = lr_mnt_prop_at(m, session_src);
+  if (sprop.unbind) { if (err) *err = -EINVAL; return NULL; }
+  if (!rec && lr_mnt_has_locked_children(m, session_src)) { if (err) *err = -EINVAL; return NULL; }
+
+  unsigned sid = cover_of(m, session_src, -1);
+  long sidx = sid ? index_of_id(m, sid) : -1;
+  lr_mntopt_t ropt = {
+    sidx >= 0 ? m->info[sidx].tmp : NULL,
+    lr_mnt_mflags_at(m, session_src) & ~LR_MF_LOCKED,
+    sidx >= 0 ? m->info[sidx].fstype : NULL,
+    sidx >= 0 ? m->info[sidx].source : NULL,
+    session_src,
+    sidx >= 0 ? m->info[sidx].sb : 0,
+    { sprop.shared, sprop.master, 0 }
+  };
+  int rkind = ropt.tmp ? LR_MNT_TMPFS : LR_MNT_BIND;
+  lr_mnt_tree_t *tr = lr_mnt_tree_new_single(host_src, rkind, &ropt, is_dir);
+  if (!tr) { if (err) *err = -ENOMEM; return NULL; }
+  if (!rec) return tr;
+
+  size_t n = m->cfg->nbind;
+  unsigned char *ub = calloc(n ? n : 1, 1);
+  unsigned *orig_id = calloc(n + 1, sizeof *orig_id);
+  if (!ub || !orig_id) { free(ub); free(orig_id); lr_mnt_tree_free(tr); if (err) *err = -ENOMEM; return NULL; }
+  for (size_t i = 0; i < n; i++)
+    if (!m->info[i].hguest && m->info[i].prop.unbind && strictly_under(m->cfg->binds[i].guest, session_src))
+      mark_subtree(m, (long)i, ub);
+  orig_id[0] = sid;
+  for (size_t i = 0; i < n; i++) {
+    if (m->info[i].hguest || ub[i] || !strictly_under(m->cfg->binds[i].guest, session_src)) continue;
+    char *rel = rebase(m->cfg->binds[i].guest, session_src, "/");
+    char *h = rel ? dupstr(m->cfg->binds[i].host) : NULL;
+    lr_mnt_node_t *nn = realloc(tr->nodes, (tr->n + 1) * sizeof *nn);
+    if (!rel || !h || !nn) {
+      free(rel); free(h); free(ub); free(orig_id); lr_mnt_tree_free(tr);
+      if (err) *err = -ENOMEM;
+      return NULL;
+    }
+    tr->nodes = nn;
+    const lr_mntinfo_t *o = &m->info[i];
+    lr_mntopt_t copt = {
+      o->tmp, o->flags, o->fstype, o->source,
+      o->src_guest ? o->src_guest : (o->kind == LR_MNT_APP ? m->cfg->binds[i].guest : NULL),
+      o->sb, { o->prop.shared, o->prop.master, 0 }
+    };
+    lr_mnt_node_t *nd = &tr->nodes[tr->n];
+    memset(nd, 0, sizeof *nd);
+    nd->rel = rel;
+    nd->host = h;
+    nd->kind = o->kind == LR_MNT_TMPFS ? LR_MNT_TMPFS : LR_MNT_BIND;
+    nd->is_dir = 1;
+    nd->parent = 0;
+    for (size_t j = 1; j < tr->n; j++)
+      if (orig_id[j] == o->parent) { nd->parent = (int)j; break; }
+    if (dup_opt(&nd->opt, &copt) != 0) {
+      free(rel); free(h); free(ub); free(orig_id); lr_mnt_tree_free(tr);
+      if (err) *err = -ENOMEM;
+      return NULL;
+    }
+    orig_id[tr->n] = o->id;
+    tr->n++;
+  }
+  free(ub);
+  free(orig_id);
+  return tr;
+}
+
+int lr_mnt_tree_setattr(lr_mnt_tree_t *tr, unsigned long set_flags, unsigned long clr_flags,
+                        int has_atime, unsigned long atime_flag, unsigned long prop_type, int rec) {
+  if (!tr || !tr->n || !valid_prop_type(prop_type)) return -EINVAL;
+  size_t lim = rec ? tr->n : 1;
+  for (size_t i = 0; i < lim; i++) {
+    unsigned long cur = tr->nodes[i].opt.flags;
+    unsigned long nf = compute_attr_flags(cur, set_flags, clr_flags, has_atime, atime_flag);
+    if (!locked_flags_ok(cur, nf)) return -EPERM;
+  }
+  for (size_t i = 0; i < lim; i++) {
+    unsigned long cur = tr->nodes[i].opt.flags;
+    unsigned long nf = compute_attr_flags(cur, set_flags, clr_flags, has_atime, atime_flag);
+    tr->nodes[i].opt.flags = (nf & LR_MF_ALL) | (cur & LR_MF_LOCKS);
+    if (prop_type == LR_MS_SHARED_) {
+      if (!tr->nodes[i].opt.prop.shared) tr->nodes[i].opt.prop.shared = new_group();
+      tr->nodes[i].opt.prop.unbind = 0;
+    } else if (prop_type == LR_MS_PRIVATE_) {
+      tr->nodes[i].opt.prop = (lr_mprop_t){0, 0, 0};
+    } else if (prop_type == LR_MS_SLAVE_) {
+      if (tr->nodes[i].opt.prop.shared) tr->nodes[i].opt.prop.master = tr->nodes[i].opt.prop.shared;
+      tr->nodes[i].opt.prop.shared = 0;
+    } else if (prop_type == LR_MS_UNBINDABLE_) {
+      tr->nodes[i].opt.prop = (lr_mprop_t){0, 0, 1};
+    }
+  }
+  return 0;
+}
+
+int lr_mnt_tree_attach(lr_mnttab_t *m, lr_mnt_tree_t *tr, const char *dst_session, int dst_is_dir, int beneath) {
+  if (!m || !tr || !tr->n || !dst_session) return -EINVAL;
+  if (!tr->nodes[0].is_dir != !dst_is_dir) return -ENOTDIR;
+  unsigned *ids = calloc(tr->n, sizeof *ids);
+  if (!ids) return -ENOMEM;
+  int rc = 0;
+  if (beneath) {
+    long qi = lr_mnt_top(m, dst_session);
+    if (qi < 0) { free(ids); return -EINVAL; }
+    if (m->info[qi].flags & LR_MF_LOCKED) { free(ids); return -EINVAL; }
+    unsigned qparent = m->info[qi].parent;
+    long at = add_entry(m, dst_session, tr->nodes[0].host, tr->nodes[0].kind, &tr->nodes[0].opt, qparent);
+    if (at < 0) { free(ids); return -ENOMEM; }
+    lr_binding_t b = m->cfg->binds[at];
+    lr_mntinfo_t in = m->info[at];
+    memmove(&m->cfg->binds[qi + 1], &m->cfg->binds[qi], sizeof b * (size_t)(at - qi));
+    memmove(&m->info[qi + 1], &m->info[qi], sizeof in * (size_t)(at - qi));
+    m->cfg->binds[qi] = b;
+    m->info[qi] = in;
+    m->info[qi + 1].parent = in.id;
+    ids[0] = in.id;
+    for (size_t k = 1; k < tr->n; k++) {
+      char *gk = rebase(tr->nodes[k].rel, "/", dst_session);
+      unsigned par = tr->nodes[k].parent >= 0 ? ids[tr->nodes[k].parent] : ids[0];
+      long cat = gk ? add_entry(m, gk, tr->nodes[k].host, tr->nodes[k].kind, &tr->nodes[k].opt, par) : -1;
+      free(gk);
+      if (cat < 0 || hide(m, (size_t)cat) != 0) { rc = -ENOMEM; break; }
+      ids[k] = m->info[cat].id;
+    }
+  } else {
+    long top = add_entry(m, dst_session, tr->nodes[0].host, tr->nodes[0].kind, &tr->nodes[0].opt, cover_of(m, dst_session, -1));
+    if (top < 0) { free(ids); return -ENOMEM; }
+    ids[0] = m->info[top].id;
+    for (size_t k = 1; k < tr->n; k++) {
+      char *gk = rebase(tr->nodes[k].rel, "/", dst_session);
+      unsigned par = tr->nodes[k].parent >= 0 ? ids[tr->nodes[k].parent] : ids[0];
+      long cat = gk ? add_entry(m, gk, tr->nodes[k].host, tr->nodes[k].kind, &tr->nodes[k].opt, par) : -1;
+      free(gk);
+      if (cat < 0) { rc = -ENOMEM; break; }
+      ids[k] = m->info[cat].id;
+    }
+  }
+  if (!rc) {
+    m->gen++;
+    recompute_enforce(m);
+    if (lr_mnt_propagate(m, ids, tr->n) != 0) rc = -ENOMEM;
+  }
+  free(ids);
+  return rc;
+}
+
+static int cmp_u64_asc(const void *a, const void *b) {
+  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+  return (x > y) - (x < y);
+}
+static int cmp_u64_desc(const void *a, const void *b) {
+  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+  return (x < y) - (x > y);
+}
+
+static int is_descendant_id(const lr_mnttab_t *m, unsigned id, unsigned anc_id) {
+  for (int hop = 0; hop < 1024; hop++) {
+    long idx = index_of_id(m, id);
+    if (idx < 0) return 0;
+    unsigned par = m->info[idx].parent;
+    if (par == anc_id) return 1;
+    if (par == 0 || par == id) return 0;
+    id = par;
+  }
+  return 0;
+}
+
+ssize_t lr_mnt_list(const lr_mnttab_t *m, const char *view_root, uint64_t target_id,
+                    uint64_t last_id, int reverse, uint64_t *out, size_t cap) {
+  if (!m || !view_root) return -EINVAL;
+  const uint64_t LSMT_ROOT_ = 0xffffffffffffffffULL;
+  unsigned view_cov = cover_of(m, view_root, -1);
+  long view_idx = view_cov ? index_of_id(m, view_cov) : -1;
+  uint64_t view_uniq = view_idx >= 0 ? m->info[view_idx].uniq_id : m->root_uniq_id;
+
+  size_t total_cap = m->cfg->nbind + 1;
+  uint64_t *all = malloc(total_cap * sizeof *all);
+  if (!all) return -ENOMEM;
+  size_t n = 0;
+
+  if (target_id == LSMT_ROOT_) {
+    all[n++] = view_uniq;
+    for (size_t i = 0; i < m->cfg->nbind; i++) {
+      if (m->info[i].hguest || m->info[i].id == view_cov) continue;
+      if (!in_view(view_root, m->cfg->binds[i].guest)) continue;
+      all[n++] = m->info[i].uniq_id;
+    }
+  } else {
+    unsigned t_mid = 0;
+    int found = 0;
+    if (target_id == view_uniq) { t_mid = view_cov; found = 1; }
+    else {
+      for (size_t i = 0; i < m->cfg->nbind; i++) {
+        if (m->info[i].hguest || !in_view(view_root, m->cfg->binds[i].guest)) continue;
+        if (m->info[i].uniq_id == target_id) { t_mid = m->info[i].id; found = 1; break; }
+      }
+    }
+    if (!found) { free(all); return -ENOENT; }
+    for (size_t i = 0; i < m->cfg->nbind; i++) {
+      if (m->info[i].hguest || m->info[i].id == t_mid) continue;
+      if (!in_view(view_root, m->cfg->binds[i].guest)) continue;
+      if (t_mid == 0 || is_descendant_id(m, m->info[i].id, t_mid)) all[n++] = m->info[i].uniq_id;
+    }
+  }
+
+  qsort(all, n, sizeof *all, reverse ? cmp_u64_desc : cmp_u64_asc);
+  size_t k = 0;
+  for (size_t i = 0; i < n && k < cap; i++) {
+    if (last_id != 0) {
+      if (!reverse && all[i] <= last_id) continue;
+      if (reverse && all[i] >= last_id) continue;
+    }
+    out[k++] = all[i];
+  }
+  free(all);
+  return (ssize_t)k;
+}
+
+static uint64_t mf_to_mount_attr(unsigned long f) {
+  uint64_t a = 0;
+  if (f & LR_MF_RDONLY) a |= 0x01ULL;
+  if (f & LR_MF_NOSUID) a |= 0x02ULL;
+  if (f & LR_MF_NODEV) a |= 0x04ULL;
+  if (f & LR_MF_NOEXEC) a |= 0x08ULL;
+  if (f & LR_MF_NOATIME) a |= 0x10ULL;
+  else if (f & LR_MF_STRICTATIME) a |= 0x20ULL;
+  if (f & LR_MF_NODIRATIME) a |= 0x80ULL;
+  if (f & LR_MF_NOSYMFOLLOW) a |= 0x200000ULL;
+  return a;
+}
+
+int lr_mnt_stat(const lr_mnttab_t *m, const char *view_root, uint64_t mnt_id, lr_mnt_stat_t *out) {
+  const uint64_t LSMT_ROOT_ = 0xffffffffffffffffULL;
+  if (!m || !view_root || !out || mnt_id == LSMT_ROOT_) return -ENOENT;
+  unsigned view_cov = cover_of(m, view_root, -1);
+  long view_idx = view_cov ? index_of_id(m, view_cov) : -1;
+  uint64_t view_uniq = view_idx >= 0 ? m->info[view_idx].uniq_id : m->root_uniq_id;
+
+  long idx = -1;
+  if (mnt_id == m->root_uniq_id && view_cov == 0) {
+    idx = -1;
+  } else {
+    int found = 0;
+    for (size_t i = 0; i < m->cfg->nbind; i++) {
+      if (m->info[i].hguest || !in_view(view_root, m->cfg->binds[i].guest)) continue;
+      if (m->info[i].uniq_id == mnt_id) { idx = (long)i; found = 1; break; }
+    }
+    if (!found) return -ENOENT;
+  }
+
+  memset(out, 0, sizeof *out);
+  const char *guest = idx >= 0 ? m->cfg->binds[idx].guest : "/";
+  const char *host = idx >= 0 ? m->cfg->binds[idx].host : m->cfg->rootfs;
+  unsigned id = idx >= 0 ? m->info[idx].id : 0;
+  unsigned long fl = idx >= 0 ? m->info[idx].flags : m->root_flags;
+  int sro = idx >= 0 ? info_sbro(&m->info[idx]) : sbro(0);
+  lr_mprop_t p = idx >= 0 ? m->info[idx].prop : m->root_prop;
+
+  out->mnt_id = mnt_id;
+  out->mnt_id_old = id == 0 ? 1u : (1000u + id);
+  if (mnt_id == view_uniq) {
+    out->mnt_parent_id = out->mnt_id;
+    out->mnt_parent_id_old = out->mnt_id_old;
+  } else {
+    unsigned pid = idx >= 0 ? m->info[idx].parent : 0;
+    long pidx = pid ? index_of_id(m, pid) : -1;
+    out->mnt_parent_id = pidx >= 0 ? m->info[pidx].uniq_id : m->root_uniq_id;
+    out->mnt_parent_id_old = pidx >= 0 ? (1000u + m->info[pidx].id) : 1u;
+  }
+  out->sb_dev_major = 0;
+  out->sb_dev_minor = (idx >= 0 && m->info[idx].tmp) ? (uint32_t)m->info[idx].tmp->dev
+                                                     : (id == 0 ? 1u : (uint32_t)(0x6000u + id));
+  out->sb_flags = sro ? 1u : 0u;
+  out->mnt_attr = mf_to_mount_attr(fl);
+  out->mnt_propagation = p.shared ? LR_MS_SHARED_ : p.master ? LR_MS_SLAVE_ : p.unbind ? LR_MS_UNBINDABLE_ : LR_MS_PRIVATE_;
+  out->mnt_peer_group = p.shared;
+  out->mnt_master = p.master;
+  out->propagate_from = dominating(m, view_root, p.master);
+
+  const char *ft = (idx >= 0 && m->info[idx].fstype) ? m->info[idx].fstype : NULL;
+  if (!ft && idx >= 0 && m->info[idx].tmp) ft = "tmpfs";
+  struct statfs sfs;
+  uint64_t magic = 0x6c65616eULL;
+  if (ft && (!strcmp(ft, "tmpfs") || !strcmp(ft, "ramfs"))) magic = 0x01021994ULL;
+  else if (ft && !strcmp(ft, "proc")) magic = 0x9fa0ULL;
+  else if (ft && !strcmp(ft, "sysfs")) magic = 0x62656572ULL;
+  else if (ft && !strcmp(ft, "cgroup2")) magic = 0x63677270ULL;
+  else if (host && statfs(host, &sfs) == 0) {
+    magic = (uint64_t)sfs.f_type;
+    if (!ft) {
+      if (magic == 0x9fa0ULL) ft = "proc";
+      else if (magic == 0x62656572ULL) ft = "sysfs";
+      else if (magic == 0x01021994ULL) ft = "tmpfs";
+      else if (magic == 0x63677270ULL) ft = "cgroup2";
+    }
+  }
+  out->sb_magic = magic;
+  snprintf(out->fstype, sizeof out->fstype, "%s", ft ? ft : (id == 0 ? "rootfs" : "bind"));
+  snprintf(out->mnt_root, sizeof out->mnt_root, "%s", (idx >= 0 && m->info[idx].src_guest) ? m->info[idx].src_guest : "/");
+  const char *mp = in_view(view_root, guest);
+  snprintf(out->mnt_point, sizeof out->mnt_point, "%s", mp ? mp : "/");
+  return 0;
 }
 
 /* ── 删目录树 ───────────────────────────────────────────────────────── */

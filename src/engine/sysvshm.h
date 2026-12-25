@@ -39,6 +39,9 @@ typedef struct lr_shm_att {
   int id;
   lr_shm_tab_t *tab;     /* 哪个 IPC 命名空间的段表 */
   struct lr_nsobj *ns;   /* 那个命名空间（NULL = 最初那个）：拿着一个引用 —— 挂着段，那个命名空间就还在（内核一样） */
+  int remote;
+  uint64_t remote_att_id;
+  ino_t remote_ino;
 } lr_shm_att_t;
 
 /* 一个地址空间挂着的那几段 */
@@ -59,6 +62,9 @@ typedef struct lr_shm_op {
   int id, flg;
   lr_shm_tab_t *tab;   /* shmat：接管那一刻它所在的 IPC 命名空间的段表 */
   struct lr_nsobj *ns;
+  int remote;
+  char *remote_path;
+  ino_t remote_ino;
   unsigned long addr, len, mapped, scratch;
   long fd, result;
   unsigned long inj_nr;

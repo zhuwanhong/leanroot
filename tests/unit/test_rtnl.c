@@ -108,8 +108,8 @@ static void addattr(uint8_t *body, size_t *bl, int type, const void *d, size_t n
 static lr_rtnl_env_t env_initial(int v6) {
   lr_rtnl_env_t v;
   memset(&v, 0, sizeof v);
-  lr_netif_t lo = {"lo", 1, 0x49, 65536, 772, 1000, 0x7f000001u, 0xff000000u, {0}, 0, 0, 0, 0, 0, -1, {0}};
-  lr_netif_t e = {"eth0", 2, 0x1043, 1500, 1, 1000, 0x0a00020fu, 0xffffff00u, {0x52, 0x54, 0, 0x12, 0x34, 0x56}, 0, 0, 0, 0, 0, -1, {0}};
+  lr_netif_t lo = {"lo", 1, 0x49, 65536, 772, 1000, 0x7f000001u, 0xff000000u, {0}, 0, 0, 0, 0, 0, -1, {0}, 0};
+  lr_netif_t e = {"eth0", 2, 0x1043, 1500, 1, 1000, 0x0a00020fu, 0xffffff00u, {0x52, 0x54, 0, 0x12, 0x34, 0x56}, 0, 0, 0, 0, 0, -1, {0}, 0};
   v.ifs[0] = lo, v.ifs[1] = e;
   v.n = 2;
   v.v6 = v6;
@@ -400,7 +400,7 @@ int main(void) {
     lr_rtnl_env_t many;
     memset(&many, 0, sizeof many);
     for (int i = 0; i < 30; i++) {
-      lr_netif_t f = {"", i + 1, 0x1043, 1500, 1, 1000, 0, 0, {0x52, 0x54, 0, 0, 0, (uint8_t)i}, 6, 0, 0, 0, 0, -1, {0}};
+      lr_netif_t f = {"", i + 1, 0x1043, 1500, 1, 1000, 0, 0, {0x52, 0x54, 0, 0, 0, (uint8_t)i}, 6, 0, 0, 0, 0, -1, {0}, 0};
       snprintf(f.name, sizeof f.name, "rmnet_data%d", i);
       many.ifs[i] = f;
     }
@@ -435,6 +435,200 @@ int main(void) {
     lr_nl_emit_split(emit, g, big, 5100, 3776);
     ok(g->n == 2 && g->len[0] == 5000 && g->len[1] == 100, "一条比上限还大的单独一个数据报");
     lr_nl_release(&mq);
+  }
+
+  /* dummy, bridge, IFLA_MASTER, IPv6 addr/route, and multicast delivery in a child netns */
+  {
+    lr_nsobj_t *nns = lr_nsobj_new(LR_NS_NET, NULL, NULL);
+    lr_nlsock_t nq;
+    lr_nl_init(&nq, nns, 3, &root, 901);
+    got_t *ev = calloc(1, sizeof *ev);
+    lr_nl_set_events(&nq, emit, ev);
+    uint8_t nlsa[12] = {16, 0, 0, 0};
+    uint32_t grps = (1u << 8) | (1u << 10); /* RTNLGRP_IPV6_IFADDR (9) | RTNLGRP_IPV6_ROUTE (11) */
+    memcpy(nlsa + 8, &grps, 4);
+    ok(lr_nl_bind(&nq, nlsa, sizeof nlsa, 901) == 0, "bind child netns socket to IPv6 multicast groups");
+    lr_rtnl_env_t nv;
+    memset(&nv, 0, sizeof nv);
+    nv.v6 = 1;
+    nv.n = lr_netns_ifs(nns, nv.ifs, 64);
+
+    /* Bring lo up */
+    run(&nq, &root, &nv, req, mkreq(req, 16, 5, 100, up, 16), g);
+    ok(g->n == 1 && u32at(g->buf[0] + 16) == 0, "child netns lo up");
+    nv = env_ns(nns, 1);
+
+    /* Create dummy0 and bring it up */
+    size_t bl = 16;
+    memset(body, 0, sizeof body);
+    body[8] = 1; /* IFF_UP */
+    addattr(body, &bl, 3, "dummy0", 7);
+    {
+      uint8_t li[16] = {10, 0, 1, 0, 'd', 'u', 'm', 'm', 'y', 0, 0, 0};
+      addattr(body, &bl, 18, li, 12);
+    }
+    run(&nq, &root, &nv, req, mkreq(req, 16, 0x605, 101, body, bl), g);
+    ok(g->n == 1 && u32at(g->buf[0] + 16) == 0, "create and bring up dummy0");
+    int d0_idx = lr_netcfg_index_of(nns, "dummy0");
+    ok(d0_idx > 1, "dummy0 assigned ifindex > 1");
+    nv = env_ns(nns, 1);
+
+    /* Create br0 and bring it up */
+    bl = 16;
+    memset(body, 0, sizeof body);
+    body[8] = 1;
+    addattr(body, &bl, 3, "br0", 4);
+    {
+      uint8_t li[16] = {11, 0, 1, 0, 'b', 'r', 'i', 'd', 'g', 'e', 0, 0};
+      addattr(body, &bl, 18, li, 12);
+    }
+    run(&nq, &root, &nv, req, mkreq(req, 16, 0x605, 102, body, bl), g);
+    int br_idx = lr_netcfg_index_of(nns, "br0");
+    ok(g->n == 1 && u32at(g->buf[0] + 16) == 0 && br_idx > 1, "create and bring up br0");
+    nv = env_ns(nns, 1);
+
+    /* Create veth pair vethA/vethB, bring both up, enslave vethA to br0 */
+    long va = lr_netcfg_veth_add(nns, "vethA", "vethB", nns, NULL, NULL, 1500, 0, 0);
+    int vb = lr_netcfg_index_of(nns, "vethB");
+    lr_nlinkset_t up_how = {1, NULL, 0, NULL, NULL, 0, 0, 0};
+    ok(va > 1 && vb > 1 && lr_netcfg_link_set(nns, (int)va, &up_how, 0, 0) == 0 &&
+           lr_netcfg_link_set(nns, vb, &up_how, 0, 0) == 0,
+       "create and bring up vethA/vethB");
+    nv = env_ns(nns, 1);
+
+    bl = 16;
+    memset(body, 0, sizeof body);
+    memcpy(body + 4, &va, 4);
+    uint32_t mval = (uint32_t)br_idx;
+    addattr(body, &bl, 10 /* IFLA_MASTER */, &mval, 4);
+    run(&nq, &root, &nv, req, mkreq(req, 16, 5, 103, body, bl), g);
+    ok(g->n == 1 && u32at(g->buf[0] + 16) == 0, "enslave vethA to br0 via IFLA_MASTER");
+    nv = env_ns(nns, 1);
+
+    /* GETLINK vethA reports IFLA_MASTER=br0; GETLINK br0 reports IFF_LOWER_UP */
+    bl = 16;
+    memset(body, 0, sizeof body);
+    memcpy(body + 4, &va, 4);
+    run(&nq, &root, &nv, req, mkreq(req, 18, 1, 104, body, bl), g);
+    const uint8_t *ma = g->n == 1 ? attr(g->buf[0], 16, 10, NULL) : NULL;
+    ok(ma && u32at(ma) == (uint32_t)br_idx, "GETLINK vethA reports IFLA_MASTER=br0");
+
+    bl = 16;
+    memset(body, 0, sizeof body);
+    memcpy(body + 4, &br_idx, 4);
+    run(&nq, &root, &nv, req, mkreq(req, 18, 1, 105, body, bl), g);
+    ok(g->n == 1 && (u32at(g->buf[0] + 24) & 0x10000u) != 0, "GETLINK br0 reports IFF_LOWER_UP");
+
+    /* Detach vethA via IFLA_MASTER=0 */
+    bl = 16;
+    memset(body, 0, sizeof body);
+    memcpy(body + 4, &va, 4);
+    mval = 0;
+    addattr(body, &bl, 10, &mval, 4);
+    run(&nq, &root, &nv, req, mkreq(req, 16, 5, 106, body, bl), g);
+    ok(g->n == 1 && u32at(g->buf[0] + 16) == 0, "detach vethA via IFLA_MASTER=0");
+    nv = env_ns(nns, 1);
+    bl = 16;
+    memset(body, 0, sizeof body);
+    memcpy(body + 4, &br_idx, 4);
+    run(&nq, &root, &nv, req, mkreq(req, 18, 1, 107, body, bl), g);
+    ok(g->n == 1 && (u32at(g->buf[0] + 24) & 0x10000u) == 0, "br0 drops IFF_LOWER_UP after detach");
+
+    /* Drain prior events before testing IPv6 multicast */
+    lr_rtnl_deliver();
+    memset(ev, 0, sizeof *ev);
+
+    /* IPv6 NEWADDR fd00:1::1/64 on dummy0 */
+    const uint8_t ip6[16] = {0xfd, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    const uint8_t pfx6[16] = {0xfd, 0, 0, 0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    const uint8_t dst6[16] = {0xfd, 0, 0, 0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9};
+    bl = 8;
+    memset(body, 0, sizeof body);
+    body[0] = 10; /* AF_INET6 */
+    body[1] = 64;
+    memcpy(body + 4, &d0_idx, 4);
+    addattr(body, &bl, 1 /* IFA_ADDRESS */, ip6, 16);
+    run(&nq, &root, &nv, req, mkreq(req, 20, 0x605, 108, body, bl), g);
+    ok(g->n == 1 && u32at(g->buf[0] + 16) == 0, "IPv6 RTM_NEWADDR fd00:1::1/64 on dummy0");
+
+    /* Non-dump GETADDR and dump GETADDR */
+    bl = 8;
+    memset(body, 0, sizeof body);
+    body[0] = 10;
+    addattr(body, &bl, 1, ip6, 16);
+    run(&nq, &root, &nv, req, mkreq(req, 22, 1, 109, body, bl), g);
+    ok(g->n == 1 && u16at(g->buf[0] + 4) == 20 && !memcmp(attr(g->buf[0], 8, 1, NULL), ip6, 16),
+       "IPv6 non-dump RTM_GETADDR finds fd00:1::1");
+
+    memset(body, 0, 8);
+    body[0] = 10;
+    run(&nq, &root, &nv, req, mkreq(req, 22, 0x301, 110, body, 8), g);
+    int found_a6 = 0;
+    for (int d = 0; d < g->n; d++)
+      for (int k = 0; k < msgs_in(g, d); k++) {
+        const uint8_t *m = msg_at(g, d, k);
+        if (u16at(m + 4) == 20 && m[16] == 10 && attr(m, 8, 1, NULL) && !memcmp(attr(m, 8, 1, NULL), ip6, 16))
+          found_a6 = 1;
+      }
+    ok(found_a6, "IPv6 RTM_GETADDR dump includes fd00:1::1");
+
+    /* IPv6 NEWROUTE fd00:aa::/64 via fd00:1::1 dev dummy0 and GETROUTE */
+    bl = 12;
+    memset(body, 0, sizeof body);
+    body[0] = 10; body[1] = 64; body[4] = 254; body[5] = 4; body[6] = 0; body[7] = 1;
+    addattr(body, &bl, 1 /* RTA_DST */, pfx6, 16);
+    uint32_t oif32 = (uint32_t)d0_idx;
+    addattr(body, &bl, 4 /* RTA_OIF */, &oif32, 4);
+    run(&nq, &root, &nv, req, mkreq(req, 24, 0x605, 111, body, bl), g);
+    ok(g->n == 1 && u32at(g->buf[0] + 16) == 0, "IPv6 RTM_NEWROUTE fd00:aa::/64 dev dummy0");
+
+    bl = 12;
+    memset(body, 0, sizeof body);
+    body[0] = 10;
+    addattr(body, &bl, 1, dst6, 16);
+    run(&nq, &root, &nv, req, mkreq(req, 26, 1, 112, body, bl), g);
+    ok(g->n == 1 && u16at(g->buf[0] + 4) == 24 && u32at(attr(g->buf[0], 12, 4, NULL)) == (uint32_t)d0_idx,
+       "IPv6 RTM_GETROUTE resolves fd00:aa::9 via dummy0");
+
+    /* Verify IPv6 multicast events fired for NEWADDR and NEWROUTE */
+    lr_rtnl_deliver();
+    int saw_ev_a6 = 0, saw_ev_r6 = 0;
+    for (int d = 0; d < ev->n; d++) {
+      const uint16_t mt = u16at(ev->buf[d] + 4);
+      if (mt == 20 && ev->buf[d][16] == 10) saw_ev_a6 = 1;
+      if (mt == 24 && ev->buf[d][16] == 10) saw_ev_r6 = 1;
+    }
+    ok(saw_ev_a6 && saw_ev_r6, "multicast events emitted for IPv6 NEWADDR and NEWROUTE");
+
+    /* IPv6 DELROUTE and DELADDR */
+    bl = 12;
+    memset(body, 0, sizeof body);
+    body[0] = 10; body[1] = 64; body[4] = 254;
+    addattr(body, &bl, 1, pfx6, 16);
+    addattr(body, &bl, 4, &oif32, 4);
+    run(&nq, &root, &nv, req, mkreq(req, 25, 5, 113, body, bl), g);
+    ok(g->n == 1 && u32at(g->buf[0] + 16) == 0, "IPv6 RTM_DELROUTE fd00:aa::/64");
+
+    bl = 8;
+    memset(body, 0, sizeof body);
+    body[0] = 10; body[1] = 64;
+    memcpy(body + 4, &d0_idx, 4);
+    addattr(body, &bl, 1, ip6, 16);
+    run(&nq, &root, &nv, req, mkreq(req, 21, 5, 114, body, bl), g);
+    ok(g->n == 1 && u32at(g->buf[0] + 16) == 0, "IPv6 RTM_DELADDR fd00:1::1/64");
+
+    /* Delete dummy0 */
+    nv = env_ns(nns, 1);
+    bl = 16;
+    memset(body, 0, sizeof body);
+    memcpy(body + 4, &d0_idx, 4);
+    run(&nq, &root, &nv, req, mkreq(req, 17, 5, 115, body, bl), g);
+    ok(g->n == 1 && u32at(g->buf[0] + 16) == 0 && lr_netcfg_index_of(nns, "dummy0") == 0,
+       "RTM_DELLINK removes dummy0");
+
+    free(ev);
+    lr_nl_release(&nq);
+    lr_nsobj_unref(nns);
   }
 
   lr_nsobj_unref(ns);

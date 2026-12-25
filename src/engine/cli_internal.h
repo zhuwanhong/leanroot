@@ -20,6 +20,8 @@ typedef struct {
   int verbose;            /* -v 给的级别（-1 = 没给，看 LEANROOT_VERBOSE） */
   int show_version;       /* -V：打一行版本就退 */
   int link2symlink;       /* -l */
+  char *qemu;             /* -q / --qemu: user-mode emulator command for foreign ELF binaries */
+  char *ipc_socket;       /* --ipc-socket: optional sidecar daemon socket for shared SysV IPC/UTS */
   char *rootfs;           /* -r */
   lr_binding_t *binds;    /* -b */
   size_t nbind;

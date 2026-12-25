@@ -11,6 +11,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "ipcd.h"
 #include "leanroot/core/msgtab.h"
 #include "ptrace.h"
 #include "leanroot/core/semtab.h"
@@ -27,6 +28,11 @@
 enum { ST_IDLE = 0, ST_NOOP, ST_ENTRY, ST_SLEEP, ST_RESTART };
 enum { K_RESULT = 1, K_SEMOP, K_MSGSND, K_MSGRCV };
 
+typedef struct lr_remote_undo {
+  int refs;
+  uint64_t id;
+} lr_remote_undo_t;
+
 /* 一条线程手上的那件事（同时只有一件） */
 struct lr_ipc_op {
   int state, kind;
@@ -37,6 +43,11 @@ struct lr_ipc_op {
   lr_msg_waiter_t mw;      /* K_MSGSND / K_MSGRCV */
   unsigned long msgp;      /* K_MSGRCV：客体的缓冲、多大 */
   uint64_t bufsz;
+  int remote;
+  uint64_t remote_wait_id;
+  int remote_done;
+  long remote_rc;
+  lr_msg_t *remote_got;
   int has_deadline;        /* semtimedop：到点的时刻（单调钟） */
   struct timespec deadline;
   unsigned long ts_addr;   /* 放 ppoll 那个超时的 scratch */
@@ -59,6 +70,65 @@ static void kick(lr_tracer_t *t, lr_tracee_t *e) {
 }
 static void sem_wake(lr_sem_waiter_t *w, void *ctx) { kick(ctx, w->ctx); }
 static void msg_wake(lr_msg_waiter_t *w, void *ctx) { kick(ctx, w->ctx); }
+
+static lr_remote_undo_t *remote_undo_new(lr_tracer_t *t) {
+  if (!t->ipcd) return NULL;
+  uint64_t id = 0;
+  if (lr_ipcd_sem_undo_new(t->ipcd, &id) != 0 || !id) return NULL;
+  lr_remote_undo_t *u = calloc(1, sizeof *u);
+  if (!u) {
+    lr_ipcd_sem_undo_free(t->ipcd, id, 0);
+    return NULL;
+  }
+  u->refs = 1;
+  u->id = id;
+  return u;
+}
+
+static void remote_undo_unref(lr_tracer_t *t, lr_tracee_t *e) {
+  lr_remote_undo_t *u = (lr_remote_undo_t *)e->remote_sem_undo;
+  if (!u) return;
+  e->remote_sem_undo = NULL;
+  if (--u->refs > 0) return;
+  if (t->ipcd) lr_ipcd_sem_undo_free(t->ipcd, u->id, tgid_or_self(e->pid));
+  free(u);
+}
+
+int lr_sysvipc_remote_waiters(const lr_tracer_t *t) {
+  if (!t || !t->ipcd) return 0;
+  int n = 0;
+  for (lr_tracee_t *e = t->tracees.head; e; e = e->next) {
+    if (e->ipc_op && e->ipc_op->state != ST_IDLE && e->ipc_op->remote && e->ipc_op->remote_wait_id && !e->ipc_op->remote_done)
+      n++;
+  }
+  return n;
+}
+
+static void on_remote_wake(const lr_ipcd_wake_t *w, void *ctx) {
+  lr_tracer_t *t = (lr_tracer_t *)ctx;
+  for (lr_tracee_t *e = t->tracees.head; e; e = e->next) {
+    struct lr_ipc_op *op = e->ipc_op;
+    if (!op || !op->remote || op->remote_wait_id != w->wait_id || op->remote_done) continue;
+    op->remote_done = 1;
+    op->remote_rc = (long)w->rc;
+    if (op->kind == K_MSGRCV && w->rc == 0) {
+      lr_msg_t *m = lr_msg_new(w->msg_type, w->data_len);
+      if (m) {
+        if (w->data_len && w->data) memcpy(m->text, w->data, w->data_len);
+        op->remote_got = m;
+      } else {
+        op->remote_rc = -ENOMEM;
+      }
+    }
+    kick(t, e);
+    break;
+  }
+}
+
+void lr_sysvipc_poll_remote(lr_tracer_t *t) {
+  if (!t || !t->ipcd) return;
+  lr_ipcd_poll(t->ipcd, on_remote_wake, t);
+}
 
 int lr_sysvipc_init(lr_tracer_t *t) {
 #ifdef LEANROOT_X86_64
@@ -96,6 +166,7 @@ lr_msg_tab_t *lr_msg_tab_of(lr_tracer_t *t, lr_tracee_t *e) {
 }
 
 void lr_sysvipc_leave(lr_tracer_t *t, lr_tracee_t *e) {
+  remote_undo_unref(t, e);
   if (!e->sem_undos) return;
   lr_sem_undos_unref(lr_sem_tab_of(t, e), e->sem_undos, tgid_or_self(e->pid), now_s());
   e->sem_undos = NULL;
@@ -116,6 +187,7 @@ int lr_sysvipc_busy(const lr_tracee_t *e) { return e->ipc_op && e->ipc_op->state
 /* ── 等的那一头 ───────────────────────────────────────────────────────── */
 
 static int waiter_done(const struct lr_ipc_op *op) {
+  if (op->remote) return op->remote_done;
   return op->kind == K_SEMOP ? op->sw.done : (op->kind == K_MSGSND || op->kind == K_MSGRCV) ? op->mw.done : 1;
 }
 
@@ -131,6 +203,19 @@ static long msg_out(lr_tracee_t *e, unsigned long msgp, uint64_t bufsz, const lr
 static long collect(lr_tracee_t *e) {
   struct lr_ipc_op *op = e->ipc_op;
   long rc = op->result;
+  if (op->remote) {
+    rc = op->remote_rc;
+    if (op->kind == K_MSGRCV && rc == 0 && op->remote_got)
+      rc = msg_out(e, op->msgp, op->bufsz, op->remote_got);
+    free(op->remote_got);
+    op->remote_got = NULL;
+    free(op->ops);
+    op->ops = NULL;
+    op->remote_wait_id = 0;
+    op->remote_done = 0;
+    op->remote = 0;
+    return rc;
+  }
   if (op->kind == K_SEMOP) {
     rc = op->sw.result;
     free(op->ops);
@@ -149,8 +234,22 @@ static long collect(lr_tracee_t *e) {
 }
 
 /* 不等了（信号、超时、线程没了）：从队里拿掉。别人已经替它做完了的（done）不在队里，手上的东西照样放 */
-static void drop(lr_tracee_t *e) {
+static void drop(lr_tracer_t *t, lr_tracee_t *e) {
   struct lr_ipc_op *op = e->ipc_op;
+  if (op->remote) {
+    if (op->remote_wait_id && !op->remote_done && t->ipcd) {
+      if (op->kind == K_SEMOP) lr_ipcd_sem_cancel(t->ipcd, op->remote_wait_id);
+      else if (op->kind == K_MSGSND || op->kind == K_MSGRCV) lr_ipcd_msg_cancel(t->ipcd, op->remote_wait_id);
+    }
+    free(op->remote_got);
+    op->remote_got = NULL;
+    free(op->ops);
+    op->ops = NULL;
+    op->remote_wait_id = 0;
+    op->remote_done = 0;
+    op->remote = 0;
+    return;
+  }
   if (op->kind == K_SEMOP) {
     lr_sem_cancel(&op->sw);
     free(op->ops);
@@ -215,7 +314,7 @@ static int sleep_inject(lr_tracer_t *t, lr_tracee_t *e) {
 /* 开始等。回 -1（已经放走）；睡不下去（没有 scratch）的当场了结、回 0（调用方放走） */
 static int wait_begin(lr_tracer_t *t, lr_tracee_t *e) {
   if (sleep_inject(t, e) == 0) return -1;
-  drop(e);
+  drop(t, e);
   settle(t, e, -ENOMEM);
   return 0;
 }
@@ -227,33 +326,83 @@ static struct lr_ipc_op *op_of(lr_tracee_t *e) {
   return e->ipc_op;
 }
 
+static size_t remote_sem_ctl_io(lr_tracer_t *t, const lr_creds_t *c, pid_t tg,
+                                int id, int cmd, int *in) {
+  *in = 0;
+#ifdef LEANROOT_X86_64
+  const size_t ds_sz = 104, nsems_off = 80;
+#else
+  const size_t ds_sz = 88, nsems_off = 64;
+#endif
+  switch (cmd) {
+    case LR_IPC_INFO:
+    case LR_SEM_INFO: return LR_SEMINFO_SIZE;
+    case LR_IPC_STAT:
+    case LR_SEM_STAT:
+    case LR_SEM_STAT_ANY: return ds_sz;
+    case LR_IPC_SET:
+      *in = 1;
+      return ds_sz;
+    case LR_SEM_GETALL:
+    case LR_SEM_SETALL: {
+      uint8_t ds[LR_SEMDS_MAX];
+      memset(ds, 0, sizeof ds);
+      size_t out = 0;
+      long rc = lr_ipcd_sem_ctl(t->ipcd, c, tg, id, 0, LR_IPC_STAT, 0, ds, 0, 1, &out);
+      if (rc == 0 && out >= nsems_off + 8) {
+        uint64_t nsems = 0;
+        memcpy(&nsems, ds + nsems_off, 8);
+        *in = (cmd == LR_SEM_SETALL);
+        if (nsems <= LR_SEMMSL) return (size_t)nsems * 2;
+      }
+      *in = (cmd == LR_SEM_SETALL);
+      return 0;
+    }
+    default: return 0;
+  }
+}
+
 /* 回 0：当场有结果（*ret）；回 1：排上队了（e->ipc_op 里记着是哪一种） */
 static int take(lr_tracer_t *t, lr_tracee_t *e, const lr_regs_t *r, long *ret) {
   unsigned long nr = lr_syscall(r);
   const lr_creds_t *c = &e->cred;
   struct lr_ipc_op *op = e->ipc_op;
   pid_t tg = tgid_or_self(e->pid);
+  const int use_remote = (t->ipcd != NULL && !e->ipc);
   op->has_deadline = 0;
   op->ts_addr = 0;
   op->kind = K_RESULT;
+  op->remote = 0;
+  op->remote_wait_id = 0;
+  op->remote_done = 0;
+  op->remote_rc = 0;
+  free(op->remote_got);
+  op->remote_got = NULL;
 
   if (nr == __NR_semget) {
     op->name = "semget";
-    *ret = lr_sem_get(lr_sem_tab_of(t, e), c, (int32_t)lr_arg(r, 0), (int)lr_arg(r, 1), (int)lr_arg(r, 2), now_s());
+    *ret = use_remote
+               ? lr_ipcd_sem_get(t->ipcd, c, (int32_t)lr_arg(r, 0), (int)lr_arg(r, 1), (int)lr_arg(r, 2))
+               : lr_sem_get(lr_sem_tab_of(t, e), c, (int32_t)lr_arg(r, 0), (int)lr_arg(r, 1), (int)lr_arg(r, 2), now_s());
     return 0;
   }
   if (nr == __NR_semctl) {
     op->name = "semctl";
     int id = (int)lr_arg(r, 0), cmd = (int)lr_arg(r, 2) & ~L_IPC_64, in = 0, io_ok = 1;
     unsigned long arg = lr_arg(r, 3);
-    size_t sz = lr_sem_ctl_io(lr_sem_tab_of(t, e), id, cmd, &in), out = 0;
+    size_t sz = use_remote ? remote_sem_ctl_io(t, c, tg, id, cmd, &in)
+                           : lr_sem_ctl_io(lr_sem_tab_of(t, e), id, cmd, &in);
+    size_t out = 0;
     uint8_t *io = malloc(sz ? sz : 1);
     if (!io) {
       *ret = -ENOMEM;
       return 0;
     }
+    if (sz) memset(io, 0, sz);
     if (in && sz && lr_read_mem(e->pid, arg, io, sz) != 0) io_ok = 0;
-    long rc = lr_sem_ctl(lr_sem_tab_of(t, e), c, tg, id, (int)lr_arg(r, 1), cmd, arg, io, io_ok, &out, now_s());
+    long rc = use_remote
+                  ? lr_ipcd_sem_ctl(t->ipcd, c, tg, id, (int)lr_arg(r, 1), cmd, arg, io, in ? sz : 0, io_ok, &out)
+                  : lr_sem_ctl(lr_sem_tab_of(t, e), c, tg, id, (int)lr_arg(r, 1), cmd, arg, io, io_ok, &out, now_s());
     if (rc >= 0 && out && lr_write_mem(e->pid, arg, io, out) != 0) rc = -EFAULT;
     free(io);
     *ret = rc;
@@ -285,17 +434,34 @@ static int take(lr_tracer_t *t, lr_tracee_t *e, const lr_regs_t *r, long *ret) {
       *ret = -EINVAL;
       return 0;
     }
-    for (unsigned i = 0; i < nops && !e->sem_undos; i++)
-      if (ops[i].flg & LR_SEM_UNDO) e->sem_undos = lr_sem_undos_new(lr_sem_tab_of(t, e)); /* 第一次用到才建（线程之间共用的那份在 clone 时就建了） */
-    long rc = lr_sem_op(lr_sem_tab_of(t, e), c, tg, e->sem_undos, id, ops, nops, now_s(), &op->sw);
-    if (rc != LR_IPC_BLOCKED) {
+    long rc = 0;
+    if (use_remote) {
+      for (unsigned i = 0; i < nops && !e->remote_sem_undo; i++)
+        if (ops[i].flg & LR_SEM_UNDO) e->remote_sem_undo = remote_undo_new(t);
+      uint64_t uid = e->remote_sem_undo ? ((lr_remote_undo_t *)e->remote_sem_undo)->id : 0;
+      uint64_t wid = 0;
+      rc = lr_ipcd_sem_op(t->ipcd, c, tg, uid, id, ops, nops, &wid);
       free(ops);
-      *ret = rc;
-      return 0;
+      if (rc != LR_IPC_BLOCKED) {
+        *ret = rc;
+        return 0;
+      }
+      op->remote = 1;
+      op->remote_wait_id = wid;
+      op->kind = K_SEMOP;
+    } else {
+      for (unsigned i = 0; i < nops && !e->sem_undos; i++)
+        if (ops[i].flg & LR_SEM_UNDO) e->sem_undos = lr_sem_undos_new(lr_sem_tab_of(t, e)); /* 第一次用到才建（线程之间共用的那份在 clone 时就建了） */
+      rc = lr_sem_op(lr_sem_tab_of(t, e), c, tg, e->sem_undos, id, ops, nops, now_s(), &op->sw);
+      if (rc != LR_IPC_BLOCKED) {
+        free(ops);
+        *ret = rc;
+        return 0;
+      }
+      op->sw.ctx = e;
+      op->ops = ops;
+      op->kind = K_SEMOP;
     }
-    op->sw.ctx = e;
-    op->ops = ops;
-    op->kind = K_SEMOP;
     if (tsp) {
       op->has_deadline = 1;
       mono(&op->deadline);
@@ -307,7 +473,9 @@ static int take(lr_tracer_t *t, lr_tracee_t *e, const lr_regs_t *r, long *ret) {
   }
   if (nr == __NR_msgget) {
     op->name = "msgget";
-    *ret = lr_msg_get(lr_msg_tab_of(t, e), c, (int32_t)lr_arg(r, 0), (int)lr_arg(r, 1), now_s());
+    *ret = use_remote
+               ? lr_ipcd_msg_get(t->ipcd, c, (int32_t)lr_arg(r, 0), (int)lr_arg(r, 1))
+               : lr_msg_get(lr_msg_tab_of(t, e), c, (int32_t)lr_arg(r, 0), (int)lr_arg(r, 1), now_s());
     return 0;
   }
   if (nr == __NR_msgctl) {
@@ -315,9 +483,12 @@ static int take(lr_tracer_t *t, lr_tracee_t *e, const lr_regs_t *r, long *ret) {
     int cmd = (int)lr_arg(r, 1) & ~L_IPC_64, io_ok = 1;
     unsigned long buf = lr_arg(r, 2);
     uint8_t io[LR_MSQDS_SIZE];
+    memset(io, 0, sizeof io);
     size_t in = lr_msg_ctl_in(cmd), out = 0;
     if (in && lr_read_mem(e->pid, buf, io, in) != 0) io_ok = 0;
-    long rc = lr_msg_ctl(lr_msg_tab_of(t, e), c, (int)lr_arg(r, 0), cmd, io, io_ok, &out, now_s());
+    long rc = use_remote
+                  ? lr_ipcd_msg_ctl(t->ipcd, c, (int)lr_arg(r, 0), cmd, io, io_ok, &out)
+                  : lr_msg_ctl(lr_msg_tab_of(t, e), c, (int)lr_arg(r, 0), cmd, io, io_ok, &out, now_s());
     if (rc >= 0 && out && lr_write_mem(e->pid, buf, io, out) != 0) rc = -EFAULT;
     *ret = rc;
     return 0;
@@ -339,6 +510,19 @@ static int take(lr_tracer_t *t, lr_tracee_t *e, const lr_regs_t *r, long *ret) {
       free(m);
       return 0;
     }
+    if (use_remote) {
+      uint64_t wid = 0;
+      long rc = lr_ipcd_msg_snd(t->ipcd, c, tg, id, type, m->text, (uint32_t)sz, (int)lr_arg(r, 3), &wid);
+      free(m);
+      if (rc != LR_IPC_BLOCKED) {
+        *ret = rc;
+        return 0;
+      }
+      op->remote = 1;
+      op->remote_wait_id = wid;
+      op->kind = K_MSGSND;
+      return 1;
+    }
     long rc = lr_msg_snd(lr_msg_tab_of(t, e), c, tg, id, m, (int)lr_arg(r, 3), now_s(), &op->mw);
     if (rc != LR_IPC_BLOCKED) {
       if (rc < 0) free(m);
@@ -352,6 +536,22 @@ static int take(lr_tracer_t *t, lr_tracee_t *e, const lr_regs_t *r, long *ret) {
   /* msgrcv */
   op->name = "msgrcv";
   lr_msg_t *m = NULL;
+  if (use_remote) {
+    uint64_t wid = 0;
+    long rc = lr_ipcd_msg_rcv(t->ipcd, c, tg, (int)lr_arg(r, 0), (uint64_t)lr_arg(r, 2), (int64_t)lr_arg(r, 3), (int)lr_arg(r, 4), &wid, &m);
+    if (rc == LR_IPC_BLOCKED) {
+      op->remote = 1;
+      op->remote_wait_id = wid;
+      op->kind = K_MSGRCV;
+      op->msgp = lr_arg(r, 1);
+      op->bufsz = (uint64_t)lr_arg(r, 2);
+      return 1;
+    }
+    if (rc == 0 && m) rc = msg_out(e, lr_arg(r, 1), (uint64_t)lr_arg(r, 2), m);
+    free(m);
+    *ret = rc;
+    return 0;
+  }
   long rc = lr_msg_rcv(lr_msg_tab_of(t, e), c, tg, (int)lr_arg(r, 0), (uint64_t)lr_arg(r, 2), (int64_t)lr_arg(r, 3), (int)lr_arg(r, 4), now_s(), &op->mw, &m);
   if (rc == LR_IPC_BLOCKED) {
     op->mw.ctx = e;
@@ -413,7 +613,7 @@ static int stops_by_default(pid_t pid, int sig) {
 static int abandon(lr_tracer_t *t, lr_tracee_t *e) {
   struct lr_ipc_op *op = e->ipc_op;
   if (t->verbose >= 1) fprintf(stderr, "leanroot warning: pid %d: sysv %s wait abandoned (unexpected syscall)\n", e->pid, op->name);
-  drop(e);
+  drop(t, e);
   op->state = ST_IDLE;
   e->in_syscall = 0;
   if (t->seccomp_on) { /* 这是 PTRACE_SYSCALL 多出来的入口停：放走，该翻译的那条随后有它自己的 EVENT_SECCOMP */
@@ -464,11 +664,11 @@ int lr_sysvipc_stop(lr_tracer_t *t, lr_tracee_t *e, int event, int sig) {
           mono(&now);
           int due = op->has_deadline && (now.tv_sec > op->deadline.tv_sec || (now.tv_sec == op->deadline.tv_sec && now.tv_nsec >= op->deadline.tv_nsec));
           if (!due) return wait_begin(t, e); /* 回退路径的定时醒来、或者醒早了：接着睡 */
-          drop(e);
+          drop(t, e);
           settle(t, e, -EAGAIN);
           return 0;
         }
-        drop(e); /* ppoll 自己出了别的错（不该有）：把那个错交回去，别空转 */
+        drop(t, e); /* ppoll 自己出了别的错（不该有）：把那个错交回去，别空转 */
         settle(t, e, rc < 0 ? rc : -EINTR);
         return 0;
       }
@@ -483,7 +683,7 @@ int lr_sysvipc_stop(lr_tracer_t *t, lr_tracee_t *e, int event, int sig) {
     if (waiter_done(op)) {
       settle(t, e, collect(e));
     } else if (lr_sig_caught(e->pid, sig) || (op->kind == K_SEMOP && stops_by_default(e->pid, sig))) {
-      drop(e);
+      drop(t, e);
       settle(t, e, -EINTR);
     }
     return -2;
@@ -494,11 +694,21 @@ int lr_sysvipc_stop(lr_tracer_t *t, lr_tracee_t *e, int event, int sig) {
 /* ── 两头 ─────────────────────────────────────────────────────────────── */
 
 void lr_sysvipc_fork(lr_tracer_t *t, lr_tracee_t *parent, lr_tracee_t *child, unsigned long flags) {
+  remote_undo_unref(t, child);
   if (child->sem_undos) {
     lr_sem_undos_unref(lr_sem_tab_of(t, child), child->sem_undos, child->pid, now_s());
     child->sem_undos = NULL;
   }
   if (!(flags & L_CLONE_SYSVSEM)) return; /* fork / vfork：孩子的 undo 账是空的 */
+  if (t->ipcd && !parent->ipc) {
+    if (!parent->remote_sem_undo) parent->remote_sem_undo = remote_undo_new(t);
+    if (parent->remote_sem_undo) {
+      lr_remote_undo_t *u = (lr_remote_undo_t *)parent->remote_sem_undo;
+      u->refs++;
+      child->remote_sem_undo = u;
+    }
+    return;
+  }
   if (!parent->sem_undos) parent->sem_undos = lr_sem_undos_new(lr_sem_tab_of(t, parent)); /* 线程：共用一份 —— 现在就建，不然以后各建各的 */
   if (parent->sem_undos) {
     parent->sem_undos->refs++;
@@ -508,10 +718,11 @@ void lr_sysvipc_fork(lr_tracer_t *t, lr_tracee_t *parent, lr_tracee_t *child, un
 
 void lr_sysvipc_gone(lr_tracer_t *t, lr_tracee_t *e) {
   if (e->ipc_op) {
-    drop(e);
+    drop(t, e);
     free(e->ipc_op);
     e->ipc_op = NULL;
   }
+  remote_undo_unref(t, e);
   if (e->sem_undos) {
     lr_sem_undos_unref(lr_sem_tab_of(t, e), e->sem_undos, tgid_or_self(e->pid), now_s()); /* 最后一个放手：欠的加回去 */
     e->sem_undos = NULL;

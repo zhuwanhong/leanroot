@@ -48,6 +48,9 @@
 #include "unixsock.h"
 #include "peercred.h"
 #include "leanroot/core/bpf.h"
+#include "gptrace.h"
+#include "ipcd.h"
+#include "qemu.h"
 #include "seccomp.h"
 
 /* 这个进程眼里的根（chroot / pivot_root 之后不是会话的 /）。 */
@@ -452,10 +455,11 @@ static int net_msg_name(lr_tracee_t *e, lr_psock_t *p, unsigned long name, uint3
     const int f = sa[0] | sa[1] << 8;
     if (p->proto != LR_NP_UDP || !((f == AF_INET && l >= 16) || (f == AF_INET6 && l >= 24))) return 0;
     uint16_t g = 0;
-    uint32_t src = 0;
-    long dr = lr_netns_dest_src(p->ns, p->proto, sa, l, &g, &src);
+    int sfam = 0;
+    uint8_t src[16];
+    long dr = lr_netns_dest_src6(p->ns, p->proto, sa, l, &g, &sfam, src);
     if (dr < 0) return (int)dr;
-    if (p->bound) lr_netns_port_src(p->ino, src, 0); /* 走 veth 发到别的命名空间：那边 recvfrom 报的来源 */
+    if (p->bound) lr_netns_port_src6(p->ino, sfam, src, 0);
     if (dr > 0) {
       const unsigned short h = lr_net_hole_of(lr_netns_sa_v4(sa, l), (int)dr);
       if (!h) return -ENETUNREACH;
@@ -1547,20 +1551,47 @@ static int readlink_prepare(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int di
    把 path 换成那个 tracee 的 guest_exe 宿主路径。内核把 exe 链接指向 loader，
    stat/open 它会拿到 loader 的 inode —— uutils coreutils 靠 inode 认自己是谁，
    必须在这里换成 guest 程序。改好返回 1（path 已是宿主路径，跳过 xlate）。 */
-static int xlate_proc_exe_path(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int path_arg) {
-  char *g = lr_read_str(e->pid, lr_arg(r, path_arg));
+static char *open_canon_guest(lr_tracer_t *t, lr_tracee_t *e, long dirfd, const char *raw, const char *pre_canon);
+
+static int xlate_proc_exe_path(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, long dirfd, int path_arg, const char *pre_canon) {
+  char *raw = pre_canon ? NULL : lr_read_str(e->pid, lr_arg(r, path_arg));
+  const char *probe = pre_canon ? pre_canon : raw;
+  if (!probe) {
+    free(raw);
+    return 0;
+  }
+  const char *last = strrchr(probe, '/');
+  last = last ? last + 1 : probe;
+  if (strcmp(last, "exe") != 0) {
+    free(raw);
+    return 0;
+  }
+  char *g = open_canon_guest(t, e, dirfd, raw, pre_canon);
+  free(raw);
   if (!g) return 0;
-  g = collapse_task_path(e, r, path_arg, g, 0); /* /proc/<pid>/task/<tid>/exe 一样 */
-  int is = is_proc_exe_path(g);
+  char *gc = proc_task_collapse(g); /* Normalize /proc/<pid>/task/<tid>/exe to /proc/<pid>/exe */
+  if (gc) {
+    free(g);
+    g = gc;
+  }
   const char *exe = NULL;
-  if (is) {
+  if (is_proc_exe_path(g)) {
     if (strcmp(g, "/proc/self/exe") == 0 || strcmp(g, "/proc/thread-self/exe") == 0) {
       exe = e->guest_exe;
     } else {
-      long pid = atol(g + 6);
-      if (pid > 0) {
-        lr_tracee_t *who = lr_tracee_find(&t->tracees, (pid_t)pid);
-        exe = who ? who->guest_exe : NULL;
+      char pidbuf[32];
+      const char *p = g + 6;
+      const char *slash = strchr(p, '/');
+      size_t plen = slash ? (size_t)(slash - p) : 0;
+      if (plen > 0 && plen < sizeof(pidbuf)) {
+        memcpy(pidbuf, p, plen);
+        pidbuf[plen] = '\0';
+        const lr_nsobj_t *pv = t->cli->fake_root ? proc_view(t, e, g) : NULL;
+        pid_t h = proc_num_host(pv, e, pidbuf);
+        if (h > 0) {
+          lr_tracee_t *who = lr_tracee_find(&t->tracees, h);
+          exe = who ? who->guest_exe : NULL;
+        }
       }
     }
   }
@@ -1662,8 +1693,13 @@ long lr_exec_binfmt(lr_tracer_t *t, lr_tracee_t *e, const char *host, const char
     int s = lr_binfmt_line(buf, &interp, &arg);
     if (s < 0) { rc = s; break; }
     if (s == 0) {
-      /* Compare byte-by-byte to avoid placing an extra ELF magic sequence into .rodata. */
-      if (n < 4 || buf[0] != 0x7f || buf[1] != 'E' || buf[2] != 'L' || buf[3] != 'F') rc = -ENOEXEC;
+      int foreign = 0;
+      if (lr_elf_probe_header(buf, (size_t)n, NULL, &foreign) != 0) {
+        rc = -ENOEXEC;
+      } else if (foreign) {
+        if (!t->qemu_host) rc = -ENOEXEC;
+        else out->foreign_elf = 1;
+      }
       break;
     }
     lv_interp[nlv] = interp;
@@ -1907,19 +1943,31 @@ static void do_execve(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int is_at, l
     free(hpath); free(gpath); lr_binfmt_free(&bf); free_strv(oenvp); return;
   }
 
-  /* 新 argv：[guest argv0, loader, 程序宿主路径, 原参数…]；#! 时 argv0 和原参数之间换成 lr_exec_binfmt 给的那几样：
-     [解释器名, loader, 解释器宿主路径, (参数), 脚本客体路径, 原参数…]（套了几层就照内核一层层往前接）。
-     argc 是 0（execve(path, {NULL}, …)）时也是三格起步 —— 原来按 argc + 2 分配、写了三格，最后那格挤掉了结尾的 NULL */
-  size_t nargv_count = 3 + (bf.argv ? bf.argc - 1 : 0) + (argc > 1 ? argc - 1 : 0);
+  /* Build argv for loader: native ELFs run directly, foreign ELFs run via emulator. */
+  char *gargv0 = bf.argv ? bf.argv[0] : (oargv[0] ? oargv[0] : gpath);
+  size_t nargv_count = (bf.foreign_elf ? (t->qemu_argc + 2 + (t->qemu_is_qemu ? 2 : 0) + 1) : 3) +
+                       (bf.argv ? bf.argc - 1 : 0) + (argc > 1 ? argc - 1 : 0);
   char **nargv = calloc(nargv_count + 1, sizeof(char *));
   if (!nargv) {
     noop(e->pid, r, -ENOMEM, pending_ret);
     goto out_free;
   }
   size_t k = 0;
-  nargv[k++] = bf.argv ? bf.argv[0] : (oargv[0] ? oargv[0] : gpath);
-  nargv[k++] = t->loader_path;
-  nargv[k++] = bf.host;
+  if (bf.foreign_elf) {
+    nargv[k++] = t->qemu_argv[0];
+    nargv[k++] = t->loader_path;
+    nargv[k++] = t->qemu_host;
+    for (size_t i = 1; i < t->qemu_argc; i++) nargv[k++] = t->qemu_argv[i];
+    if (t->qemu_is_qemu) {
+      nargv[k++] = (char *)"-0";
+      nargv[k++] = gargv0;
+    }
+    nargv[k++] = (char *)gprog;
+  } else {
+    nargv[k++] = gargv0;
+    nargv[k++] = t->loader_path;
+    nargv[k++] = bf.host;
+  }
   for (size_t i = 1; i < bf.argc; i++) nargv[k++] = bf.argv[i]; /* (参数)、脚本客体路径：解释器在 guest 里 open 它，传 guest 路径 */
   for (size_t i = 1; i < argc; i++) nargv[k++] = oargv[i];       /* argv[0] 已经换掉了 */
   /* 文件能力：真去跑的那一个（#! 脚本的是解释器）带着 security.capability、又不在 nosuid 的一层上 —— 要的给不全、
@@ -1973,21 +2021,28 @@ static void do_execve(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int is_at, l
   /* 给 loader 铺 auxv 用的两样（loader.c）：guest 眼里是照哪条路径执行的（AT_EXECFN）、这条线程的假身份（AT_UID 那四个） */
   char idbuf[96];
   char *execfn_env = NULL;
-  if (view_of(t, e) != &t->cfg) { /* 换过根、或者在另一个挂载命名空间里：loader 手上那份（会话最初的）配置不作数 */
-    char *ih2 = interp_of(t, e, prog);
-    if (ih2) {
-      size_t n = strlen(ih2) + 20;
+  {
+    const char *ov_interp_src = NULL;
+    char *ih2 = NULL;
+    if (bf.foreign_elf && t->qemu_interp) {
+      ov_interp_src = t->qemu_interp;
+    } else if (view_of(t, e) != &t->cfg) {
+      ih2 = interp_of(t, e, prog);
+      ov_interp_src = ih2;
+    }
+    if (ov_interp_src) {
+      size_t n = strlen(ov_interp_src) + 20;
       ov_interp = malloc(n);
       if (ov_interp) {
-        snprintf(ov_interp, n, "_LEANROOT_INTERP=%s", ih2);
+        snprintf(ov_interp, n, "_LEANROOT_INTERP=%s", ov_interp_src);
         size_t i = 0;
         while (i < nconf && strncmp(conf[i], "_LEANROOT_INTERP=", 17) != 0) i++;
         if (i == nconf && nconf < 8) nconf++;
         else if (i == nconf) i = nconf + 1; /* 放不下：不覆盖别的 */
         if (i < nconf) { conf[i] = ov_interp; conf_len[i] = strlen(ov_interp); }
       }
-      free(ih2);
     }
+    free(ih2);
   }
   if (t->cli->fake_root) { /* AT_UID / AT_EUID / AT_GID / AT_EGID 照 exec 之后的身份、AT_SECURE 照内核那几条（setuid / 文件能力提了权） */
     lr_creds_t dry;
@@ -2105,24 +2160,25 @@ static void do_execve(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int is_at, l
   /* 记住这个 tracee 现在跑的 guest 程序（/proc/self/exe 要报它，见 readlink 出口） */
   free(e->guest_exe);
   e->guest_exe = strdup(prog);
-  /* 以及 guest 的 argv（/proc/self/cmdline 要报它：新版 Rust args_os 读 cmdline）。
-     新布局 argv[0]=guest argv0，argv[1]=loader，argv[2]=宿主路径，真正的
-     guest 参数从 args_start=3 起（shebang 时含可选参数和脚本客体路径）。 */
+  /* Record original guest argv (excluding loader and emulator wrapper arguments). */
   {
-    size_t args_start = 3;
-    if (args_start > nargv_count) args_start = nargv_count;
-    size_t cl = 0;
-    cl += strlen(nargv[0]) + 1;
-    for (size_t i = args_start; i < nargv_count; i++) cl += strlen(nargv[i]) + 1;
+    size_t cl = strlen(gargv0) + 1;
+    for (size_t i = 1; i < bf.argc; i++) cl += strlen(bf.argv[i]) + 1;
+    for (size_t i = 1; i < argc; i++) cl += strlen(oargv[i]) + 1;
     char *gc = malloc(cl ? cl : 1);
     if (gc) {
       char *q = gc;
-      size_t l = strlen(nargv[0]) + 1;
-      memcpy(q, nargv[0], l);
+      size_t l = strlen(gargv0) + 1;
+      memcpy(q, gargv0, l);
       q += l;
-      for (size_t i = args_start; i < nargv_count; i++) {
-        size_t l = strlen(nargv[i]) + 1;
-        memcpy(q, nargv[i], l);
+      for (size_t i = 1; i < bf.argc; i++) {
+        l = strlen(bf.argv[i]) + 1;
+        memcpy(q, bf.argv[i], l);
+        q += l;
+      }
+      for (size_t i = 1; i < argc; i++) {
+        l = strlen(oargv[i]) + 1;
+        memcpy(q, oargv[i], l);
         q += l;
       }
       if (q == gc) *q++ = '\0';
@@ -2391,22 +2447,102 @@ static char *pidns_loadavg_text(lr_tracee_t *e) {
   return out;
 }
 
-/* 合成的文本写进 tmp 下一个文件、这条 open 改成开它（出口删掉：开着的描述符照样读得到） */
-static int serve_text(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int path_arg, char *text) {
+/* Write raw bytes to a unique temp file and redirect the open syscall to it.
+ * The file is unlinked on syscall exit while the returned fd remains readable. */
+static int serve_bytes(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int path_arg, const void *buf, size_t len) {
   static unsigned serial;
   char path[4096];
-  snprintf(path, sizeof path, "%s/leanroot-tns-%d-%u", t->tmp_dir, (int)getpid(), ++serial);
+  snprintf(path, sizeof path, "%s/leanroot-proc-%d-%u", t->tmp_dir, (int)getpid(), ++serial);
   int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
-  if (fd < 0) { free(text); return 0; }
-  if (write(fd, text, strlen(text)) < 0) { /* 写不全就是个短的文件 */ }
+  if (fd < 0) return 0;
+  const unsigned char *p = buf;
+  size_t rem = len;
+  while (rem > 0) {
+    ssize_t w = write(fd, p, rem);
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    p += (size_t)w;
+    rem -= (size_t)w;
+  }
   close(fd);
-  free(text);
+  if (rem > 0) { unlink(path); return 0; }
   unsigned long a = lr_tracee_scratch_put(e, path, strlen(path) + 1);
   if (!a) { unlink(path); return 0; }
   lr_set_arg(r, path_arg, a);
   free(e->idf_unlink);
   e->idf_unlink = strdup(path);
   return 1;
+}
+
+static int serve_text(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int path_arg, char *text) {
+  int ok = text ? serve_bytes(t, e, r, path_arg, text, strlen(text)) : 0;
+  free(text);
+  return ok;
+}
+
+static char *open_canon_guest(lr_tracer_t *t, lr_tracee_t *e, long dirfd, const char *raw, const char *pre_canon) {
+  if (pre_canon) return strdup(pre_canon);
+  if (!raw) return NULL;
+  char *abs = guest_abs_at(t, e, dirfd, raw);
+  char *c = abs ? lr_canon(view_of(t, e), t->io, abs, 0) : NULL;
+  free(abs);
+  return c;
+}
+
+/* Keep /proc/sys/kernel/osrelease and /proc/version consistent with -k. */
+static int open_proc_kernel_release(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, long dirfd, int path_arg, long fl, const char *pre_canon) {
+  if (!t->cli->kernel_release || (fl & O_ACCMODE) != O_RDONLY) return 0;
+  char *raw = pre_canon ? NULL : lr_read_str(e->pid, lr_arg(r, path_arg));
+  const char *probe = pre_canon ? pre_canon : raw;
+  if (!probe) { free(raw); return 0; }
+  const char *last = strrchr(probe, '/');
+  last = last ? last + 1 : probe;
+  if (strcmp(last, "osrelease") != 0 && strcmp(last, "version") != 0) { free(raw); return 0; }
+  char *c = open_canon_guest(t, e, dirfd, raw, pre_canon);
+  free(raw);
+  if (!c) return 0;
+  int is_osrel = strcmp(c, "/proc/sys/kernel/osrelease") == 0;
+  int is_ver = strcmp(c, "/proc/version") == 0;
+  free(c);
+  if (!is_osrel && !is_ver) return 0;
+  char *h = lr_resolve(view_of(t, e), t->io, is_osrel ? "/proc/sys/kernel/osrelease" : "/proc/version", 1);
+  struct stat st;
+  int present = h && (lstat(h, &st) == 0 || errno == EACCES || errno == EPERM);
+  free(h);
+  if (!present) {
+    char *hp = lr_resolve(view_of(t, e), t->io, "/proc/self", 0);
+    present = hp && lstat(hp, &st) == 0;
+    free(hp);
+  }
+  if (!present) return 0;
+  const char *rel = t->cli->kernel_release;
+  if (is_osrel) {
+    size_t n = strlen(rel) + 2;
+    char *txt = malloc(n);
+    if (!txt) return 0;
+    snprintf(txt, n, "%s\n", rel);
+    return serve_text(t, e, r, path_arg, txt);
+  }
+  char *hv = read_whole("/proc/version");
+  static const char k_prefix[] = "Linux version ";
+  if (hv && strncmp(hv, k_prefix, sizeof(k_prefix) - 1) == 0) {
+    const char *rest = hv + sizeof(k_prefix) - 1;
+    while (*rest && *rest != ' ' && *rest != '\n') rest++;
+    size_t n = (sizeof(k_prefix) - 1) + strlen(rel) + strlen(rest) + 1;
+    char *txt = malloc(n);
+    if (!txt) { free(hv); return 0; }
+    snprintf(txt, n, "%s%s%s", k_prefix, rel, rest);
+    free(hv);
+    return serve_text(t, e, r, path_arg, txt);
+  }
+  free(hv);
+  size_t n = strlen(rel) + 48;
+  char *txt = malloc(n);
+  if (!txt) return 0;
+  snprintf(txt, n, "Linux version %s (leanroot) #1 SMP\n", rel);
+  return serve_text(t, e, r, path_arg, txt);
 }
 
 /* /proc/net/<名字>、/proc/<self|thread-self|号>/net/<名字>、/proc/<号>/task/<号>/net/<名字> 说的是哪个 tracee（不是这几种、不是我们的：NULL） */
@@ -2429,36 +2565,35 @@ static lr_tracee_t *net_dev_owner(lr_tracer_t *t, lr_tracee_t *e, const char *g,
 }
 
 static char *procnet_text(lr_tracer_t *t, lr_tracee_t *rd, const lr_tracee_t *who, int which); /* 下面网络那一段 */
-static int openat_procstat(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int path_arg) {
-  char *g = lr_read_str(e->pid, lr_arg(r, path_arg));
-  if (!g) return 0;
-  /* 先便宜地筛：最后一段是 stat / uptime 才往下看（每个 open 都过这里） */
-  const char *last = strrchr(g, '/');
-  last = last ? last + 1 : g;
+static int openat_procstat(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, long dirfd, int path_arg, long fl, const char *pre_canon) {
+  char *raw = pre_canon ? NULL : lr_read_str(e->pid, lr_arg(r, path_arg));
+  const char *probe = pre_canon ? pre_canon : raw;
+  if (!probe) { free(raw); return 0; }
+  /* Fast basename filter (called on every open). */
+  const char *last = strrchr(probe, '/');
+  last = last ? last + 1 : probe;
   static const char *const pnames[] = {"tcp", "tcp6", "udp", "udp6", "unix"}; /* LR_PN_* 的次序 */
   int pn = -1;
   for (int k = 0; k < 5 && pn < 0; k++)
     if (!strcmp(last, pnames[k])) pn = k;
   if (strcmp(last, "stat") != 0 && strcmp(last, "uptime") != 0 && strcmp(last, "dev") != 0 && strcmp(last, "sched") != 0 && strcmp(last, "children") != 0 &&
-      strcmp(last, "loadavg") != 0 && pn < 0) { free(g); return 0; }
-  const int want_dev = strcmp(last, "dev") == 0; /* last 指着 g 里面：g 下面就换掉了 */
-  /* 按规范化之后的 guest 路径认，不按字面：busybox 的 top 是先 chdir("/proc") 再开相对的 "stat" */
-  char *abs = guest_abs_at(t, e, path_arg == 1 ? (long)(int)lr_arg(r, 0) : AT_FDCWD, g);
-  free(g);
-  g = abs ? lr_canon(view_of(t, e), t->io, abs, 0) : NULL;
-  free(abs);
+      strcmp(last, "loadavg") != 0 && pn < 0) { free(raw); return 0; }
+  const int want_dev = strcmp(last, "dev") == 0; /* last may point inside raw before free(raw). */
+  /* Match on the canonicalized guest path so relative opens under /proc work. */
+  char *g = open_canon_guest(t, e, dirfd, raw, pre_canon);
+  free(raw);
   if (!g) return 0;
   if (pn >= 0) { /* /proc/<pid>/net/tcp 那几个：那个进程所在的网络命名空间里我们跟着的 socket，现拼 */
     lr_tracee_t *who = t->cli->fake_root ? net_dev_owner(t, e, g, pnames[pn]) : NULL;
     free(g);
-    if (!who || ((long)lr_arg(r, path_arg + 1) & O_ACCMODE) != O_RDONLY) return 0;
+    if (!who || (fl & O_ACCMODE) != O_RDONLY) return 0;
     char *text = procnet_text(t, e, who, pn);
     return text ? serve_text(t, e, r, path_arg, text) : 0;
   }
   if (want_dev) { /* /proc/<pid>/net/dev（/proc/net 指着 self/net）：那个进程在别的网络命名空间里 —— 只有 lo */
     lr_tracee_t *who = t->cli->fake_root ? net_dev_owner(t, e, g, "dev") : NULL;
     free(g);
-    if (!who || !who->netns || ((long)lr_arg(r, path_arg + 1) & O_ACCMODE) != O_RDONLY) return 0;
+    if (!who || !who->netns || (fl & O_ACCMODE) != O_RDONLY) return 0;
     lr_netif_t ifs[LR_NETIF_MAX];
     const int n = lr_netns_ifs(who->netns, ifs, LR_NETIF_MAX);
     char *text = malloc(8192);
@@ -2466,14 +2601,14 @@ static int openat_procstat(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int pat
     if (lr_netif_dev_text(ifs, n, text, 8192) <= 0) text[0] = 0;
     return serve_text(t, e, r, path_arg, text);
   }
-  if (t->cli->fake_root && e->pidns && !strcmp(g, "/proc/loadavg") && ((long)lr_arg(r, path_arg + 1) & O_ACCMODE) == O_RDONLY) {
+  if (t->cli->fake_root && e->pidns && !strcmp(g, "/proc/loadavg") && (fl & O_ACCMODE) == O_RDONLY) {
     free(g);
     char *text = pidns_loadavg_text(e);
     return text ? serve_text(t, e, r, path_arg, text) : 0;
   }
   {
     const lr_nsobj_t *pv0 = t->cli->fake_root ? proc_view(t, e, g) : NULL;
-    if (pv0 && ((long)lr_arg(r, path_arg + 1) & O_ACCMODE) == O_RDONLY) {
+    if (pv0 && (fl & O_ACCMODE) == O_RDONLY) {
       char *text = pidns_proc_text(e, g, pv0);
       if (text) {
         free(g);
@@ -2485,7 +2620,7 @@ static int openat_procstat(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int pat
   int is_uptime = strcmp(g, "/proc/uptime") == 0;
   const long long boff = t->cli->fake_root && e->tns ? lr_timens_off(e->tns, 7) : 0;
   const lr_nsobj_t *pv = t->cli->fake_root ? proc_view(t, e, g) : NULL; /* pid 命名空间里挂的 proc */
-  if ((boff || (pv && !is_uptime)) && !is_stat && ((long)lr_arg(r, path_arg + 1) & O_ACCMODE) == O_RDONLY) { /* time 命名空间（见上） */
+  if ((boff || (pv && !is_uptime)) && !is_stat && (fl & O_ACCMODE) == O_RDONLY) { /* time 命名空间（见上） */
     char *text = is_uptime ? timens_uptime_text(t, boff) : timens_pid_stat_text(e, g, boff, pv);
     if (text) {
       free(g);
@@ -2496,15 +2631,13 @@ static int openat_procstat(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int pat
   char *h = lr_resolve(view_of(t, e), t->io, g, 1);
   free(g);
   if (!h) return 0;
-  int probe = open(h, O_RDONLY | O_CLOEXEC);
-  if (probe >= 0) {
-    close(probe); /* 宿主那份读得了：一个字都不碰 */
+  int probe_fd = open(h, O_RDONLY | O_CLOEXEC);
+  if (probe_fd >= 0) {
+    close(probe_fd); /* Host file is readable; leave it untouched. */
     free(h);
     return 0;
   }
-  /* 打不开就合成（EACCES/EPERM/ENOENT 都算 —— 安卓的 LSM 对 App 上下文
-     可能报 ENOENT 而不是 EACCES）。别的错也合成：这两个文件在 Linux 上
-     一定存在，打不开就只可能是权限那类事。 */
+  /* Synthesize when host /proc/stat or /proc/uptime cannot be opened (e.g., LSM denial). */
   free(h);
   char *syn = lr_procstat_synthesize(t, is_uptime ? "/proc/uptime" : "/proc/stat");
   if (!syn) return 0;
@@ -2512,30 +2645,53 @@ static int openat_procstat(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int pat
   free(syn);
   if (!a) return 0;
   lr_set_arg(r, path_arg, a);
-  return 1; /* 改完了：这条 open(at) 已经是宿主语义，跳过 xlate */
+  return 1;
 }
 
-/* /proc/self/maps 合成：新 Rust（uutils coreutils）的 current_exe 读 maps 第一行
-   带路径的映射，而 loader 是唯一被 execve 的二进制 —— 那一行是 loader 路径。
-   把 loader 的映射行 pathname 换成 guest 程序路径，其余原样。 */
-static char *synth_proc_maps_path(lr_tracer_t *t, lr_tracee_t *e) {
-  if (!e->guest_exe || !t->loader_path) return NULL;
-  char link[64];
-  snprintf(link, sizeof link, "/proc/%d/maps", e->pid);
-  FILE *f = fopen(link, "r");
-  if (!f) return NULL;
+/* Match a trailing loader path in a /proc/<pid>/{maps,smaps} line when preceded by whitespace. */
+static size_t match_loader_suffix(const char *line, size_t n, const char *path) {
+  if (!path || !path[0]) return 0;
+  size_t plen = strlen(path);
+  if (n > plen && strcmp(line + n - plen, path) == 0 &&
+      (line[n - plen - 1] == ' ' || line[n - plen - 1] == '\t')) {
+    return plen;
+  }
+  return 0;
+}
+
+/* Rewrite loader pathname entries in /proc/<pid>/{maps,smaps} to the guest executable path
+ * of the target tracee `who` (not the calling tracee `e`). */
+static int serve_proc_maps(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int path_arg,
+                           const lr_tracee_t *who, const char *leaf) {
+  if (!who || !who->guest_exe || !t->loader_path || !t->loader_path[0]) return 0;
+  char host_path[64];
+  snprintf(host_path, sizeof host_path, "/proc/%d/%s", (int)who->pid, leaf);
+  FILE *f = fopen(host_path, "r");
+  if (!f) return 0;
+  char real_buf[PATH_MAX];
+  const char *loader_real = realpath(t->loader_path, real_buf);
+  if (loader_real && strcmp(loader_real, t->loader_path) == 0) loader_real = NULL;
+  char *guest_rep = lr_host_to_guest(view_of(t, e), who->guest_exe);
+  const char *rep = guest_rep ? guest_rep : who->guest_exe;
+
+  static unsigned serial;
   char path[4096];
-  snprintf(path, sizeof path, "%s/leanroot-maps-%d-%d", t->tmp_dir, (int)getpid(), (int)e->pid);
+  snprintf(path, sizeof path, "%s/leanroot-maps-%d-%u", t->tmp_dir, (int)getpid(), ++serial);
   FILE *out = fopen(path, "w");
-  if (!out) { fclose(f); return NULL; }
-  size_t llen = strlen(t->loader_path);
+  if (!out) {
+    fclose(f);
+    free(guest_rep);
+    return 0;
+  }
   char line[8192];
   while (fgets(line, sizeof line, f)) {
     size_t n = strlen(line);
     while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
-    if (n >= llen && strcmp(line + n - llen, t->loader_path) == 0) {
-      fwrite(line, 1, n - llen, out);
-      fputs(e->guest_exe, out);
+    size_t mlen = match_loader_suffix(line, n, t->loader_path);
+    if (!mlen) mlen = match_loader_suffix(line, n, loader_real);
+    if (mlen) {
+      fwrite(line, 1, n - mlen, out);
+      fputs(rep, out);
       fputc('\n', out);
     } else {
       fputs(line, out);
@@ -2543,91 +2699,132 @@ static char *synth_proc_maps_path(lr_tracer_t *t, lr_tracee_t *e) {
     }
   }
   fclose(f);
-  fclose(out);
-  return strdup(path);
-}
-
-static int is_proc_maps_path(const char *p) {
-  if (strcmp(p, "/proc/self/maps") == 0 || strcmp(p, "/proc/thread-self/maps") == 0) return 1;
-  if (strncmp(p, "/proc/", 6) != 0) return 0;
-  const char *q = p + 6;
-  if (*q < '1' || *q > '9') return 0;
-  while (*q >= '0' && *q <= '9') q++;
-  return strcmp(q, "/maps") == 0;
-}
-
-/* open(at) 打开 proc 下的 maps 时换成合成文件（path 指向 scratch 里的 tmp 路径）。 */
-static int open_proc_maps(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int path_arg) {
-  char *g = lr_read_str(e->pid, lr_arg(r, path_arg));
-  if (t->verbose >= 3)
-    fprintf(stderr, "[tracer] open_proc_maps pid=%d path=%s guest_exe=%s\n",
-            e->pid, g ? g : "(unreadable)", e->guest_exe ? e->guest_exe : "(null)");
-  if (!g) return 0;
-  g = collapse_task_path(e, r, path_arg, g, 0); /**/
-  int is = is_proc_maps_path(g);
-  free(g);
-  if (!is) return 0;
-  char *syn = synth_proc_maps_path(t, e);
-  if (!syn) { if (t->verbose >= 3) fprintf(stderr, "[tracer] open_proc_maps synth failed\n"); return 0; }
-  unsigned long a = lr_tracee_scratch_put(e, syn, strlen(syn) + 1);
-  if (!a) {
-    if (t->verbose >= 3) fprintf(stderr, "[tracer] open_proc_maps: no scratch\n");
-    free(syn);
-    return 0;
-  }
+  int werr = ferror(out);
+  if (fclose(out) != 0) werr = 1;
+  free(guest_rep);
+  if (werr) { unlink(path); return 0; }
+  unsigned long a = lr_tracee_scratch_put(e, path, strlen(path) + 1);
+  if (!a) { unlink(path); return 0; }
   lr_set_arg(r, path_arg, a);
-  if (t->verbose >= 3) fprintf(stderr, "[tracer] open_proc_maps ok scratch=%lx -> %s\n", a, syn);
-  free(syn);
+  free(e->idf_unlink);
+  e->idf_unlink = strdup(path);
   return 1;
 }
 
-/* /proc/self/cmdline、/proc/<pid>/cmdline 合成：guest 的 argv（NUL 分隔）。
-   新版 Rust 的 args_os 在 Linux 上读 cmdline，而内核侧的 cmdline 是 loader 的
-   argv（argv[0] = loader 路径），不换掉的话程序会把 loader 当自己名字。 */
-static int is_proc_cmdline_path(const char *p) {
-  if (strcmp(p, "/proc/self/cmdline") == 0 || strcmp(p, "/proc/thread-self/cmdline") == 0) return 1;
-  if (strncmp(p, "/proc/", 6) != 0) return 0;
-  const char *q = p + 6;
-  if (*q < '1' || *q > '9') return 0;
-  while (*q >= '0' && *q <= '9') q++;
-  return strcmp(q, "/cmdline") == 0;
-}
-
-static char *synth_proc_cmdline_path(lr_tracer_t *t, lr_tracee_t *e, const char *gpath) {
-  /* /proc/<pid>/cmdline：pid 指谁，报谁的 guest argv（不是 tracee 就透传宿主） */
+static int open_proc_maps(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, long dirfd, int path_arg, long fl, const char *pre_canon) {
+  if ((fl & O_ACCMODE) != O_RDONLY || !t->loader_path || !t->loader_path[0]) return 0;
+  char *raw = pre_canon ? NULL : lr_read_str(e->pid, lr_arg(r, path_arg));
+  const char *probe = pre_canon ? pre_canon : raw;
+  if (!probe) { free(raw); return 0; }
+  const char *last = strrchr(probe, '/');
+  last = last ? last + 1 : probe;
+  if (strcmp(last, "maps") != 0 && strcmp(last, "smaps") != 0) { free(raw); return 0; }
+  char *c = open_canon_guest(t, e, dirfd, raw, pre_canon);
+  free(raw);
+  if (!c) return 0;
+  char a[32], b[32], leaf[16];
+  int n = 0;
+  const lr_nsobj_t *pv = t->cli->fake_root ? proc_view(t, e, c) : NULL;
   const lr_tracee_t *who = NULL;
-  if (strncmp(gpath, "/proc/self/cmdline", 18) == 0 || strncmp(gpath, "/proc/thread-self/cmdline", 24) == 0) {
-    who = e;
-  } else {
-    long pid = atol(gpath + 6);
-    if (pid > 0) who = lr_tracee_find(&t->tracees, (pid_t)pid);
+  if (sscanf(c, "/proc/%31[^/]/task/%31[0-9]/%15[a-z]%n", a, b, leaf, &n) == 3 && n && !c[n] &&
+      (!strcmp(leaf, "maps") || !strcmp(leaf, "smaps"))) {
+    pid_t ha = proc_num_host(pv, e, !strcmp(a, "thread-self") ? "self" : a);
+    pid_t hb = proc_num_host(pv, e, b);
+    if (ha > 0 && hb > 0) {
+      who = lr_tracee_find(&t->tracees, hb);
+      if (!who) who = lr_tracee_find(&t->tracees, ha);
+    }
+  } else if (n = 0, sscanf(c, "/proc/%31[^/]/%15[a-z]%n", a, leaf, &n) == 2 && n && !c[n] &&
+             (!strcmp(leaf, "maps") || !strcmp(leaf, "smaps"))) {
+    if (!strcmp(a, "self") || !strcmp(a, "thread-self")) {
+      who = e;
+    } else {
+      pid_t ha = proc_num_host(pv, e, a);
+      if (ha > 0) who = lr_tracee_find(&t->tracees, ha);
+    }
   }
-  const char *payload = who ? who->guest_cmdline : NULL;
-  if (!payload || !who->guest_cmdline_len) return NULL;
-  char path[4096];
-  snprintf(path, sizeof path, "%s/leanroot-cmdline-%d-%d", t->tmp_dir, (int)getpid(), (int)e->pid);
-  FILE *f = fopen(path, "w");
-  if (!f) return NULL;
-  fwrite(payload, 1, who->guest_cmdline_len, f); /* 每个参数带着自己的 NUL，跟内核 cmdline 一个格式（原来是 strlen + 1：只写得出 argv[0]） */
-  fclose(f);
-  return strdup(path);
+  free(c);
+  if (!who || !who->guest_exe) return 0;
+  int ok = serve_proc_maps(t, e, r, path_arg, who, leaf);
+  if (t->verbose >= 3)
+    fprintf(stderr, "[tracer] open_proc_maps target=%d leaf=%s ok=%d\n", (int)who->pid, leaf, ok);
+  return ok;
 }
 
-static int open_proc_cmdline(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int path_arg) {
-  char *g = lr_read_str(e->pid, lr_arg(r, path_arg));
-  if (!g) return 0;
-  g = collapse_task_path(e, r, path_arg, g, 0); /**/
-  int is = is_proc_cmdline_path(g);
-  if (!is) { free(g); return 0; }
-  char *syn = synth_proc_cmdline_path(t, e, g);
-  free(g);
-  if (!syn) return 0;
-  unsigned long a = lr_tracee_scratch_put(e, syn, strlen(syn) + 1);
-  if (!a) { free(syn); return 0; }
-  lr_set_arg(r, path_arg, a);
-  if (t->verbose >= 3) fprintf(stderr, "[tracer] open_proc_cmdline ok scratch=%lx -> %s\n", a, syn);
-  free(syn);
-  return 1;
+/* Synthesize /proc/<pid>[/task/<tid>]/cmdline with the guest argv (NUL-separated). */
+static int open_proc_cmdline(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, long dirfd, int path_arg, long fl, const char *pre_canon) {
+  if ((fl & O_ACCMODE) != O_RDONLY) return 0;
+  char *raw = pre_canon ? NULL : lr_read_str(e->pid, lr_arg(r, path_arg));
+  const char *probe = pre_canon ? pre_canon : raw;
+  if (!probe) { free(raw); return 0; }
+  const char *last = strrchr(probe, '/');
+  last = last ? last + 1 : probe;
+  if (strcmp(last, "cmdline") != 0) { free(raw); return 0; }
+  char *c = open_canon_guest(t, e, dirfd, raw, pre_canon);
+  free(raw);
+  if (!c) return 0;
+  char a[32], b[32], leaf[16];
+  int n = 0;
+  const lr_nsobj_t *pv = t->cli->fake_root ? proc_view(t, e, c) : NULL;
+  const lr_tracee_t *who = NULL;
+  if (sscanf(c, "/proc/%31[^/]/task/%31[0-9]/%15[a-z]%n", a, b, leaf, &n) == 3 && n && !c[n] &&
+      !strcmp(leaf, "cmdline")) {
+    pid_t ha = proc_num_host(pv, e, !strcmp(a, "thread-self") ? "self" : a);
+    pid_t hb = proc_num_host(pv, e, b);
+    if (ha > 0 && hb > 0) {
+      who = lr_tracee_find(&t->tracees, hb);
+      if (!who) who = lr_tracee_find(&t->tracees, ha);
+    }
+  } else if (n = 0, sscanf(c, "/proc/%31[^/]/%15[a-z]%n", a, leaf, &n) == 2 && n && !c[n] &&
+             !strcmp(leaf, "cmdline")) {
+    if (!strcmp(a, "self") || !strcmp(a, "thread-self")) {
+      who = e;
+    } else {
+      pid_t ha = proc_num_host(pv, e, a);
+      if (ha > 0) who = lr_tracee_find(&t->tracees, ha);
+    }
+  }
+  free(c);
+  if (!who || !who->guest_cmdline || !who->guest_cmdline_len) return 0;
+  return serve_bytes(t, e, r, path_arg, who->guest_cmdline, who->guest_cmdline_len);
+}
+
+/* Synthesize /proc/<pid>[/task/<tid>]/auxv from the guest ELF auxiliary vector. */
+static int open_proc_auxv(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, long dirfd, int path_arg, long fl, const char *pre_canon) {
+  if ((fl & O_ACCMODE) != O_RDONLY) return 0;
+  char *raw = pre_canon ? NULL : lr_read_str(e->pid, lr_arg(r, path_arg));
+  const char *probe = pre_canon ? pre_canon : raw;
+  if (!probe) { free(raw); return 0; }
+  const char *last = strrchr(probe, '/');
+  last = last ? last + 1 : probe;
+  if (strcmp(last, "auxv") != 0) { free(raw); return 0; }
+  char *c = open_canon_guest(t, e, dirfd, raw, pre_canon);
+  free(raw);
+  if (!c) return 0;
+  char a[32], b[32], leaf[16];
+  int n = 0;
+  const lr_nsobj_t *pv = t->cli->fake_root ? proc_view(t, e, c) : NULL;
+  const lr_tracee_t *who = NULL;
+  if (sscanf(c, "/proc/%31[^/]/task/%31[0-9]/%15[a-z]%n", a, b, leaf, &n) == 3 && n && !c[n] &&
+      !strcmp(leaf, "auxv")) {
+    pid_t ha = proc_num_host(pv, e, !strcmp(a, "thread-self") ? "self" : a);
+    pid_t hb = proc_num_host(pv, e, b);
+    if (ha > 0 && hb > 0) {
+      who = lr_tracee_find(&t->tracees, hb);
+      if (!who) who = lr_tracee_find(&t->tracees, ha);
+    }
+  } else if (n = 0, sscanf(c, "/proc/%31[^/]/%15[a-z]%n", a, leaf, &n) == 2 && n && !c[n] &&
+             !strcmp(leaf, "auxv")) {
+    if (!strcmp(a, "self") || !strcmp(a, "thread-self")) {
+      who = e;
+    } else {
+      pid_t ha = proc_num_host(pv, e, a);
+      if (ha > 0) who = lr_tracee_find(&t->tracees, ha);
+    }
+  }
+  free(c);
+  if (!who || !who->guest_auxv || !who->guest_auxv_len) return 0;
+  return serve_bytes(t, e, r, path_arg, who->guest_auxv, who->guest_auxv_len);
 }
 
 /* openat 打开 loader 路径时换成 guest_exe（glibc 的 PR_SET_AUXV 没被拦到时的兜底）。 */
@@ -2783,8 +2980,8 @@ static void stash_l2s_if_link(lr_tracer_t *t, lr_tracee_t *e, const char *host) 
   }
 }
 
-static int open_proc_exe_or_loader(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int path_arg, int *needs_exit) {
-  if (xlate_proc_exe_path(t, e, r, path_arg) || open_loader_path_as_guest(t, e, r, path_arg)) {
+static int open_proc_exe_or_loader(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, long dirfd, int path_arg, const char *pre_canon, int *needs_exit) {
+  if (xlate_proc_exe_path(t, e, r, dirfd, path_arg, pre_canon) || open_loader_path_as_guest(t, e, r, path_arg)) {
     if (t->cli->link2symlink) {
       char *h = lr_read_str(e->pid, lr_arg(r, path_arg));
       if (h) {
@@ -2822,15 +3019,19 @@ static int open_follows(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int dirfd_
 #define LR_RESOLVE_IN_ROOT 0x10u
 #define LR_RESOLVE_EMULATED (LR_RESOLVE_NO_XDEV | LR_RESOLVE_NO_SYMLINKS | LR_RESOLVE_BENEATH | LR_RESOLVE_IN_ROOT)
 
-/* 带着上面那几样的 openat2：照客体语义、带着约束把路径解出来（lr_canon_at），换成宿主的绝对路径写进参数 1、dirfd 换成 AT_FDCWD。
-   返回 1 = 换好了（调用方把那几位从 how.resolve 里清掉）；0 = 没动（读不出路径、空串、起点在客体外面）；负数 = -errno（照规矩该失败：EXDEV / ELOOP）。 */
-static int openat2_confined(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int follow_last, uint64_t resolve) {
+/* Resolve path under openat2(2) RESOLVE_{NO_XDEV,NO_SYMLINKS,BENEATH,IN_ROOT}
+ * constraints into a canonical guest path.
+ * Returns 1 with *out_canon set on success, 0 if base directory is outside guest,
+ * or negative -errno when the lookup violates a constraint or fails. */
+static int openat2_resolve_guest(lr_tracer_t *t, lr_tracee_t *e, int dirfd,
+                                 const char *g, int follow_last, uint64_t resolve,
+                                 char **out_canon) {
+  *out_canon = NULL;
+  if (!g || !g[0]) return 0;
   const lr_pathcfg_t *v = view_of(t, e);
-  char *g = lr_read_str(e->pid, lr_arg(r, 1));
-  if (!g || !g[0]) { free(g); return 0; }
   const int confined = (resolve & (LR_RESOLVE_BENEATH | LR_RESOLVE_IN_ROOT)) != 0;
-  char *bg = (g[0] == '/' && !confined) ? strdup("/") : guest_dir_of(t, e, (int)lr_arg(r, 0));
-  if (!bg) { free(g); return 0; }
+  char *bg = (g[0] == '/' && !confined) ? strdup("/") : guest_dir_of(t, e, dirfd);
+  if (!bg) return 0;
   int dir_only = ends_dir_only(g);
   int wf = ((follow_last || dir_only) ? 0 : LR_W_NOFOLLOW_LAST) | LR_W_STOP_AT_L2S;
   if (resolve & LR_RESOLVE_BENEATH) wf |= LR_W_BENEATH;
@@ -2838,11 +3039,9 @@ static int openat2_confined(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int fo
   if (resolve & LR_RESOLVE_NO_SYMLINKS) wf |= LR_W_NO_SYMLINKS;
   int err = 0, rc = 1;
   char *c = lr_canon_at(v, t->io, bg, g, wf, &err);
-  char *h = NULL;
   if (!c) {
     rc = (err == -EXDEV || err == -ELOOP || err == -ENOENT) ? err : -ENAMETOOLONG;
   } else if (resolve & LR_RESOLVE_NO_XDEV) {
-    /* 不许跨挂载点：起点和落点得在同一层挂载上（按我们自己那张表：-b 来的、mount 模拟出来的） */
     lr_fsroot_t *f = fs_of(t, e);
     char *cs = lr_fsroot_to_session(f, c), *bs = lr_fsroot_to_session(f, bg);
     if (!cs || !bs) rc = -ENOMEM;
@@ -2850,29 +3049,9 @@ static int openat2_confined(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int fo
     free(cs);
     free(bs);
   }
-  if (rc == 1) {
-    h = lr_guest_to_host(v, c);
-    if (h && dir_only) {
-      size_t hl = strlen(h);
-      char *hs = hl > 0 && h[hl - 1] != '/' ? realloc(h, hl + 2) : h;
-      if (!hs) { free(h); h = NULL; }
-      else if (hs != h || (hl > 0 && hs[hl - 1] != '/')) { h = hs; h[hl] = '/'; h[hl + 1] = '\0'; }
-    }
-    if (!h) rc = -ENOMEM;
-  }
-  if (rc == 1) {
-    if (t->cli->link2symlink && follow_last) stash_l2s_if_link(t, e, h);
-    if (t->verbose >= 3) fprintf(stderr, "[tracer]   openat2 resolve=%#llx %s (base %s) -> %s\n", (unsigned long long)resolve, g, bg, h);
-    unsigned long a = lr_tracee_scratch_put(e, h, strlen(h) + 1);
-    if (a) {
-      lr_set_arg(r, 1, a);
-      lr_set_arg(r, 0, (unsigned long)(long)AT_FDCWD);
-    } /* 要不到 scratch：e->scratch_oom 已经置上，这条系统调用收尾时回 ENOMEM */
-  }
-  free(h);
-  free(c);
   free(bg);
-  free(g);
+  if (rc == 1) *out_canon = c;
+  else free(c);
   return rc;
 }
 
@@ -2911,7 +3090,7 @@ static char *session_of_arg(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int di
 
 /* open 一族 / chdir 的入口：这一趟有过模拟出来的挂载的话，记下它落在哪一层（出口成功了进账）。返回 1 = 要出口停 */
 static int op_stash(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int dirfd_arg, int argi, int follow, int kind) {
-  if (!g_rec_on) return 0;
+  if (!g_rec_on && !lr_mnt_any_ro()) return 0;
   char *sp = session_of_arg(t, e, r, dirfd_arg, argi, follow);
   if (!sp) return 0;
   lr_mnttab_t *m = mnt_of(t, e);
@@ -3192,31 +3371,31 @@ static char *read_whole(const char *path) {
 
 static char *guest_abs_at(lr_tracer_t *t, lr_tracee_t *e, long dirfd, const char *p); /* 定义在下面 */
 
-static int open_proc_mounts(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int path_arg) {
-  char *g = lr_read_str(e->pid, lr_arg(r, path_arg));
-  if (!g) return 0;
-  /* 先便宜地筛（每个 open 都过这里）：最后一段是这三个名字才往下看 */
-  const char *last = strrchr(g, '/');
-  last = last ? last + 1 : g;
-  if (strcmp(last, "mounts") != 0 && strcmp(last, "mountinfo") != 0 && strcmp(last, "mtab") != 0) { free(g); return 0; }
-  char *abs = guest_abs_at(t, e, path_arg == 1 ? (long)(int)lr_arg(r, 0) : AT_FDCWD, g);
-  free(g);
-  char *c = abs ? lr_canon(view_of(t, e), t->io, abs, 0) : NULL; /* /etc/mtab 是指过来的链接：追完再认 */
-  free(abs);
+static int open_proc_mounts(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, long dirfd, int path_arg, const char *pre_canon) {
+  char *raw = pre_canon ? NULL : lr_read_str(e->pid, lr_arg(r, path_arg));
+  const char *probe = pre_canon ? pre_canon : raw;
+  if (!probe) { free(raw); return 0; }
+  /* Fast basename filter (called on every open). */
+  const char *last = strrchr(probe, '/');
+  last = last ? last + 1 : probe;
+  if (strcmp(last, "mounts") != 0 && strcmp(last, "mountinfo") != 0 && strcmp(last, "mtab") != 0) { free(raw); return 0; }
+  char *c = open_canon_guest(t, e, dirfd, raw, pre_canon);
+  free(raw);
   if (!c) return 0;
-  /* 认：/proc/mounts；/proc/<self|thread-self|数字>[/task/<数字>]/<mounts|mountinfo> */
+  /* Match /proc/mounts and /proc/<self|thread-self|pid>[/task/<tid>]/<mounts|mountinfo>. */
   int literal = strcmp(c, "/proc/mounts") == 0, info = 0;
   lr_tracee_t *who = e;
   if (!literal) {
     char a[32], b[32], d[32];
     int n = 0;
+    const lr_nsobj_t *pv = t->cli->fake_root ? proc_view(t, e, c) : NULL;
     if (sscanf(c, "/proc/%31[^/]/task/%31[0-9]/%31[a-z]%n", a, b, d, &n) == 3 && c[n] == '\0') {
-      who = lr_tracee_find(&t->tracees, (pid_t)atol(b));
+      pid_t h = proc_num_host(pv, e, b);
+      who = h ? lr_tracee_find(&t->tracees, h) : NULL;
     } else if (sscanf(c, "/proc/%31[^/]/%31[a-z]%n", a, d, &n) == 2 && c[n] == '\0') {
       if (strcmp(a, "self") != 0 && strcmp(a, "thread-self") != 0) {
-        char *end = NULL;
-        long pid = strtol(a, &end, 10);
-        who = end && !*end && pid > 0 ? lr_tracee_find(&t->tracees, (pid_t)pid) : NULL;
+        pid_t h = proc_num_host(pv, e, a);
+        who = h ? lr_tracee_find(&t->tracees, h) : NULL;
       }
     } else {
       who = NULL;
@@ -3229,7 +3408,7 @@ static int open_proc_mounts(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int pa
   const char *app_file = NULL; /* App 绑在 /proc/mounts 上的那份文件（宿主路径） */
   int emulated = 0;
   for (size_t i = 0; i < m->cfg->nbind; i++) {
-    if (m->info[i].kind != LR_MNT_APP) emulated = 1;
+    if (m->info[i].kind != LR_MNT_APP || (m->info[i].flags & LR_MF_RDONLY)) emulated = 1;
     else if (strcmp(m->cfg->binds[i].guest, "/proc/mounts") == 0) app_file = m->cfg->binds[i].host;
   }
   if (literal ? !emulated : !(emulated || app_file)) return 0;
@@ -3239,51 +3418,30 @@ static int open_proc_mounts(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int pa
   if (!base) return 0;
   char *text = lr_mnt_render(m, fs_of(t, who)->root, base, info);
   free(base);
-  if (!text) return 0;
-  char path[4096];
-  snprintf(path, sizeof path, "%s/leanroot-mounts-%d-%d", t->tmp_dir, (int)getpid(), (int)e->pid);
-  FILE *f = fopen(path, "w");
-  if (!f) { free(text); return 0; }
-  fputs(text, f);
-  fclose(f);
-  free(text);
-  unsigned long a = lr_tracee_scratch_put(e, path, strlen(path) + 1);
-  if (!a) return 0;
-  lr_set_arg(r, path_arg, a);
-  return 1; /* 改完了：这条 open 已经是宿主路径，跳过 xlate */
+  return text ? serve_text(t, e, r, path_arg, text) : 0;
 }
 
 /* /proc/sysvipc/{sem,msg,shm}：给模拟出来的那三张表（semtab / msgtab / shmtab），不是宿主内核的。
    util-linux 的 ipcs 先读这三个文件、读不到才退回 *ctl：安卓上没有这个目录（内核没开 System V IPC），它走的是 *ctl、看见的是我们的；
    可在内核开着 System V 的机器上（容器、考卷），原样放过去它读到的是**宿主内核**的那几项 —— 跟 ipcmk 刚建的对不上，ipcrm 照着删还删不掉
    （2026-11-19 量到的）。两种机器上都给同一份：这台 Linux 自己的。 */
-static int open_proc_sysvipc(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int path_arg) {
-  char *g = lr_read_str(e->pid, lr_arg(r, path_arg));
-  if (!g) return 0;
-  const char *last = strrchr(g, '/'); /* 先便宜地筛（每个 open 都过这里） */
-  last = last ? last + 1 : g;
-  if (strcmp(last, "sem") != 0 && strcmp(last, "msg") != 0 && strcmp(last, "shm") != 0) { free(g); return 0; }
-  char *abs = guest_abs_at(t, e, path_arg == 1 ? (long)(int)lr_arg(r, 0) : AT_FDCWD, g);
-  free(g);
-  char *c = abs ? lr_canon(view_of(t, e), t->io, abs, 0) : NULL;
-  free(abs);
+static int open_proc_sysvipc(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, long dirfd, int path_arg, const char *pre_canon) {
+  char *raw = pre_canon ? NULL : lr_read_str(e->pid, lr_arg(r, path_arg));
+  const char *probe = pre_canon ? pre_canon : raw;
+  if (!probe) { free(raw); return 0; }
+  const char *last = strrchr(probe, '/'); /* Fast basename filter (called on every open). */
+  last = last ? last + 1 : probe;
+  if (strcmp(last, "sem") != 0 && strcmp(last, "msg") != 0 && strcmp(last, "shm") != 0) { free(raw); return 0; }
+  char *c = open_canon_guest(t, e, dirfd, raw, pre_canon);
+  free(raw);
   if (!c) return 0;
   int which = strcmp(c, "/proc/sysvipc/sem") == 0 ? 1 : strcmp(c, "/proc/sysvipc/msg") == 0 ? 2 : strcmp(c, "/proc/sysvipc/shm") == 0 ? 3 : 0;
   free(c);
   if (!which) return 0;
-  char *text = which == 1 ? lr_sem_proc_text(lr_sem_tab_of(t, e)) : which == 2 ? lr_msg_proc_text(lr_msg_tab_of(t, e)) : lr_shm_proc_text(lr_shm_tab_of(t, e)); /* 读的那个所在的 IPC 命名空间的 */
-  if (!text) return 0;
-  char path[4096];
-  snprintf(path, sizeof path, "%s/leanroot-sysvipc-%d-%d", t->tmp_dir, (int)getpid(), (int)e->pid);
-  FILE *f = fopen(path, "w");
-  if (!f) { free(text); return 0; }
-  fputs(text, f);
-  fclose(f);
-  free(text);
-  unsigned long a = lr_tracee_scratch_put(e, path, strlen(path) + 1);
-  if (!a) return 0;
-  lr_set_arg(r, path_arg, a);
-  return 1;
+  char *text = (t->ipcd && !e->ipc)
+                   ? (which == 1 ? lr_ipcd_sem_proc(t->ipcd) : which == 2 ? lr_ipcd_msg_proc(t->ipcd) : lr_ipcd_shm_proc(t->ipcd))
+                   : (which == 1 ? lr_sem_proc_text(lr_sem_tab_of(t, e)) : which == 2 ? lr_msg_proc_text(lr_msg_tab_of(t, e)) : lr_shm_proc_text(lr_shm_tab_of(t, e)));
+  return text ? serve_text(t, e, r, path_arg, text) : 0;
 }
 
 /* ── 模拟的 tmpfs 的设备号（mounts.h 的 lr_tmpfs_t）──────────────────────────────
@@ -3424,10 +3582,37 @@ static void fake_stat_exit(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int buf
 
 /* statx 出口：mask 里要了哪几个字段才写哪几个（内核只保证 mask 里的有效）。
    -l 报 mode/nlink，-0 报 uid/gid = 问的那条线程的 fsuid / fsgid。 */
+static void statx_apply_mnt_id(lr_tracer_t *t, lr_tracee_t *e, unsigned long mask, unsigned char *sx) {
+  if (!e->st_mnt_sess) return;
+  if (mask & (0x1000ul | 0x4000ul)) {
+    uint64_t uniq_id = 0;
+    uint32_t old_id = 0;
+    lr_mnt_cover_uniq(mnt_of(t, e), e->st_mnt_sess, &uniq_id, &old_id);
+    uint64_t mval = (mask & 0x4000ul) ? uniq_id : (uint64_t)old_id;
+    uint32_t mbit = (mask & 0x4000ul) ? 0x4000u : 0x1000u;
+    if (sx) {
+      uint32_t sm = 0;
+      memcpy(&sm, sx, 4);
+      sm = (sm & ~0x5000u) | mbit;
+      memcpy(sx, &sm, 4);
+      memcpy(sx + 144, &mval, 8);
+    } else {
+      uint32_t sm = 0;
+      if (lr_read_mem(e->pid, e->st_buf, &sm, 4) == 0) {
+        sm = (sm & ~0x5000u) | mbit;
+        lr_write_mem(e->pid, e->st_buf, &sm, 4);
+        lr_write_mem(e->pid, e->st_buf + 144, &mval, 8);
+      }
+    }
+  }
+  free(e->st_mnt_sess);
+  e->st_mnt_sess = NULL;
+}
+
 static void fake_statx_exit(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r) {
-  if (!t->cli->link2symlink && !t->cli->fake_root) return;
-  if (lr_ret(r) != 0) return;
-  if (lr_arg(r, 4) != e->st_buf) return;
+  if (!t->cli->link2symlink && !t->cli->fake_root && !e->st_mnt_sess) return;
+  if (lr_ret(r) != 0) { free(e->st_mnt_sess); e->st_mnt_sess = NULL; return; }
+  if (lr_arg(r, 4) != e->st_buf) { free(e->st_mnt_sess); e->st_mnt_sess = NULL; return; }
   unsigned long mask = lr_arg(r, 3); /* statx(dirfd, path, flags, mask, buf) */
   int wrote = 0;
   if (t->cli->link2symlink && e->st_path) {
@@ -3445,6 +3630,7 @@ static void fake_statx_exit(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r) {
         memcpy(sx + LR_STATX_UID_OFF, &u, 4);
         memcpy(sx + LR_STATX_GID_OFF, &g, 4);
       }
+      statx_apply_mnt_id(t, e, mask, sx);
       lr_write_mem(e->pid, e->st_buf, sx, sizeof sx);
       free(e->st_path);
       e->st_path = NULL;
@@ -3471,6 +3657,7 @@ static void fake_statx_exit(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r) {
         memcpy(sx + LR_STATX_UID_OFF, &u, 4);
         memcpy(sx + LR_STATX_GID_OFF, &g, 4);
       }
+      statx_apply_mnt_id(t, e, mask, sx);
       lr_write_mem(e->pid, e->st_buf, sx, sizeof sx);
       free(e->st_path);
       e->st_path = NULL;
@@ -3498,6 +3685,7 @@ static void fake_statx_exit(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r) {
     free(e->stat_host);
     e->stat_host = NULL;
   }
+  statx_apply_mnt_id(t, e, mask, NULL);
   (void)wrote;
   free(e->st_path);
   e->st_path = NULL;
@@ -3747,12 +3935,25 @@ static void sweep_stale_tmpfs(const char *mdir) {
 static int new_mount(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, const char *ts, const char *type, const char *data, unsigned long mflags) {
   if (!type || !type[0]) return -EINVAL;
   lr_mnttab_t *m = mnt_of(t, e);
-  /* 新挂一个文件系统要在哪一层有能力（内核 mount_capable）：tmpfs、ramfs、devpts 这几个许用户命名空间里挂，看自己那一层；
-     proc、sysfs、mqueue、cgroup 也许、可看的是 pid / 网络 / IPC / cgroup 命名空间的属主 —— 这里那几个都只有一个、归最外面那一层；
-     别的（ext4、nfs……）只有最外面那一层的 root 才行。内核先认类型（不认得 ENODEV），再查这个，再找设备（ENOTBLK）。跟 其他宿主一样 */
+  /* Match Linux mount_capable() / filesystem get_tree() semantics:
+     tmpfs/ramfs/devpts/overlay/fuse require CAP_SYS_ADMIN in the caller's userns;
+     proc/sysfs/mqueue/cgroup require CAP_SYS_ADMIN in the userns owning the
+     corresponding active namespace; all other types require the initial userns. */
   if (!strcmp(type, "tmpfs") || !strcmp(type, "ramfs") || pseudo_fs_dir(type) || fs_type_kind(type)) {
-    int own = !strcmp(type, "tmpfs") || !strcmp(type, "ramfs") || !strcmp(type, "devpts") || !strcmp(type, "overlay") || !strcmp(type, "fuse");
-    if (!lr_creds_ns_capable(&e->cred, own ? e->cred.ns : NULL, LR_CAP_SYS_ADMIN)) return -EPERM;
+    lr_userns_t *need_ns = NULL;
+    if (!strcmp(type, "tmpfs") || !strcmp(type, "ramfs") || !strcmp(type, "devpts") ||
+        !strcmp(type, "overlay") || !strcmp(type, "fuse")) {
+      need_ns = e->cred.ns;
+    } else if (!strcmp(type, "proc")) {
+      need_ns = e->pidns ? e->pidns->owner : NULL;
+    } else if (!strcmp(type, "sysfs")) {
+      need_ns = e->netns ? e->netns->owner : NULL;
+    } else if (!strcmp(type, "mqueue")) {
+      need_ns = e->ipc ? e->ipc->owner : NULL;
+    } else if (!strcmp(type, "cgroup") || !strcmp(type, "cgroup2")) {
+      need_ns = e->cgns ? e->cgns->owner : NULL;
+    }
+    if (!lr_creds_ns_capable(&e->cred, need_ns, LR_CAP_SYS_ADMIN)) return -EPERM;
   }
   /* 列表（/proc/mounts）第一列：照调用者给的那个「设备」名；没给就用类型名 */
   char *srcname = lr_arg(r, 0) ? lr_read_str(e->pid, lr_arg(r, 0)) : NULL;
@@ -4100,6 +4301,596 @@ static int ns_placeholder(lr_tracer_t *t, lr_mnttab_t *m) {
   return 0;
 }
 
+/* ── New mount API (Linux 5.2+) and statmount(2)/listmount(2) ────────────── */
+enum { LR_MFD_FSCTX = 1, LR_MFD_TREE = 2 };
+typedef struct {
+  char *path;
+  unsigned long dev, ino;
+  int kind;
+  /* LR_MFD_FSCTX fields */
+  char *fsname, *source, *host;
+  lr_tmpfs_t *tmp;
+  unsigned mode;
+  int ro, has_ro, has_mode, created, mounted, is_pick;
+  unsigned long long pick_serial;
+  char *pick_sess;
+  /* LR_MFD_TREE fields */
+  lr_mnt_tree_t *tree;
+  int attached;
+  int is_proc;
+} lr_mntfd_t;
+
+static lr_mntfd_t *g_mntfds;
+static size_t g_nmntfds, g_capmntfds;
+static unsigned g_mntfd_serial;
+static unsigned g_fsopen_tmp_serial;
+
+static void mntfd_free_all(void) {
+  for (size_t i = 0; i < g_nmntfds; i++) {
+    if (g_mntfds[i].path) { unlink(g_mntfds[i].path); free(g_mntfds[i].path); }
+    free(g_mntfds[i].fsname);
+    free(g_mntfds[i].source);
+    free(g_mntfds[i].host);
+    free(g_mntfds[i].pick_sess);
+    lr_tmpfs_unref(g_mntfds[i].tmp);
+    lr_mnt_tree_free(g_mntfds[i].tree);
+  }
+  free(g_mntfds);
+  g_mntfds = NULL;
+  g_nmntfds = g_capmntfds = 0;
+}
+
+static lr_mntfd_t *mntfd_alloc(lr_tracer_t *t, int kind) {
+  if (g_nmntfds == g_capmntfds) {
+    size_t nc = g_capmntfds ? g_capmntfds * 2 : 16;
+    lr_mntfd_t *nv = realloc(g_mntfds, nc * sizeof *nv);
+    if (!nv) return NULL;
+    g_mntfds = nv;
+    g_capmntfds = nc;
+  }
+  char dir[4096], path[4096];
+  snprintf(dir, sizeof dir, "%s/mntfd", t->tmp_dir);
+  mkdir(dir, 0700);
+  snprintf(path, sizeof path, "%s/mntfd/%d-%u", t->tmp_dir, (int)getpid(), ++g_mntfd_serial);
+  int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+  if (fd < 0) return NULL;
+  struct stat st;
+  if (fstat(fd, &st) != 0) { close(fd); unlink(path); return NULL; }
+  close(fd);
+  lr_mntfd_t *mf = &g_mntfds[g_nmntfds];
+  memset(mf, 0, sizeof *mf);
+  mf->path = strdup(path);
+  if (!mf->path) { unlink(path); return NULL; }
+  mf->dev = (unsigned long)st.st_dev;
+  mf->ino = (unsigned long)st.st_ino;
+  mf->kind = kind;
+  g_nmntfds++;
+  return mf;
+}
+
+static lr_mntfd_t *mntfd_by_fd(lr_tracee_t *e, int fd) {
+  if (fd < 0 || !g_nmntfds) return NULL;
+  struct stat st;
+  if (live_stat(e->pid, fd, &st) != 0) return NULL;
+  for (size_t i = 0; i < g_nmntfds; i++) {
+    if (g_mntfds[i].dev == (unsigned long)st.st_dev && g_mntfds[i].ino == (unsigned long)st.st_ino)
+      return &g_mntfds[i];
+  }
+  return NULL;
+}
+
+static void retarget(pid_t pid, lr_regs_t *r, unsigned long nr);
+
+static int mntfd_retarget_open(lr_tracee_t *e, lr_regs_t *r, const lr_mntfd_t *mf, int cloexec) {
+  unsigned long a = lr_tracee_scratch_put(e, mf->path, strlen(mf->path) + 1);
+  if (!a) return -ENOMEM;
+  lr_set_arg(r, 0, (unsigned long)(long)AT_FDCWD);
+  lr_set_arg(r, 1, a);
+  lr_set_arg(r, 2, (unsigned long)(O_RDONLY | (cloexec ? O_CLOEXEC : 0)));
+  lr_set_arg(r, 3, 0);
+  retarget(e->pid, r, __NR_openat);
+  return 0;
+}
+
+static int mount_attr_bits_to_lr(uint64_t ma, unsigned long *out_mf, int *has_atime, unsigned long *atime_mf) {
+  const uint64_t known = 0x01ULL | 0x02ULL | 0x04ULL | 0x08ULL | 0x70ULL | 0x80ULL | 0x100000ULL | 0x200000ULL;
+  if (ma & ~known) return -EINVAL;
+  if (ma & 0x100000ULL /* MOUNT_ATTR_IDMAP */) return -EOPNOTSUPP;
+  unsigned long f = 0;
+  if (ma & 0x01ULL) f |= LR_MF_RDONLY;
+  if (ma & 0x02ULL) f |= LR_MF_NOSUID;
+  if (ma & 0x04ULL) f |= LR_MF_NODEV;
+  if (ma & 0x08ULL) f |= LR_MF_NOEXEC;
+  if (ma & 0x80ULL) f |= LR_MF_NODIRATIME;
+  if (ma & 0x200000ULL) f |= LR_MF_NOSYMFOLLOW;
+  if (out_mf) *out_mf = f;
+  if (has_atime && atime_mf) {
+    uint64_t at = ma & 0x70ULL;
+    if (at == 0x10ULL) { *has_atime = 1; *atime_mf = LR_MF_NOATIME; }
+    else if (at == 0x20ULL) { *has_atime = 1; *atime_mf = LR_MF_STRICTATIME; }
+    else if (at == 0) { *has_atime = 0; *atime_mf = 0; }
+    else return -EINVAL;
+  }
+  return 0;
+}
+
+static int parse_mount_attr(pid_t pid, unsigned long uaddr, unsigned long usize,
+                            unsigned long *set_mf, unsigned long *clr_mf,
+                            int *has_atime, unsigned long *atime_mf, unsigned long *prop) {
+  *set_mf = *clr_mf = *atime_mf = *prop = 0;
+  *has_atime = 0;
+  if (!uaddr && !usize) return 0;
+  if (usize < 32 /* MOUNT_ATTR_SIZE_VER0 */) return -EINVAL;
+  if (usize > 4096) return -E2BIG;
+  unsigned char buf[256];
+  size_t rlen = usize < sizeof buf ? usize : sizeof buf;
+  if (lr_read_mem(pid, uaddr, buf, rlen) != 0) return -EFAULT;
+  for (size_t i = 32; i < rlen; i++)
+    if (buf[i] != 0) return -E2BIG;
+  if (usize > sizeof buf) {
+    unsigned char *tail = malloc(usize - sizeof buf);
+    if (!tail) return -ENOMEM;
+    int bad = 0;
+    if (lr_read_mem(pid, uaddr + sizeof buf, tail, usize - sizeof buf) != 0) { free(tail); return -EFAULT; }
+    for (size_t i = 0; i < usize - sizeof buf; i++)
+      if (tail[i] != 0) { bad = 1; break; }
+    free(tail);
+    if (bad) return -E2BIG;
+  }
+  uint64_t attr_set, attr_clr, propagation;
+  memcpy(&attr_set, buf, 8);
+  memcpy(&attr_clr, buf + 8, 8);
+  memcpy(&propagation, buf + 16, 8);
+  int rc = mount_attr_bits_to_lr(attr_set, set_mf, has_atime, atime_mf);
+  if (rc) return rc;
+  int dummy_at = 0;
+  unsigned long clr_at = 0;
+  rc = mount_attr_bits_to_lr(attr_clr, clr_mf, &dummy_at, &clr_at);
+  if (rc) return rc;
+  if ((attr_clr & 0x70ULL) == 0x70ULL && (attr_set & 0x70ULL) == 0) {
+    *has_atime = 1;
+    *atime_mf = LR_MF_RELATIME;
+  }
+  if (propagation != 0 && propagation != (1ul << 17) && propagation != (1ul << 18) &&
+      propagation != (1ul << 19) && propagation != (1ul << 20))
+    return -EINVAL;
+  *prop = (unsigned long)propagation;
+  return 0;
+}
+
+static char *session_of_fd(lr_tracer_t *t, lr_tracee_t *e, int fd) {
+  if (fd == AT_FDCWD) return strdup(e->cwd_guest ? e->cwd_guest : "/");
+  if (fd < 0) return NULL;
+  struct stat st;
+  if (live_stat(e->pid, fd, &st) == 0) {
+    const fdrec_t *rec = rec_find(tg_of(e), fd, st.st_dev, st.st_ino);
+    if (rec && rec->guest) return strdup(rec->guest);
+  }
+  char *sp = alias_dir_session(t, e, fd);
+  if (sp) return sp;
+  char link[64], hbuf[4096];
+  snprintf(link, sizeof link, "/proc/%d/fd/%d", (int)e->pid, fd);
+  ssize_t n = readlink(link, hbuf, sizeof hbuf - 1);
+  if (n <= 0) return NULL;
+  hbuf[n] = '\0';
+  char *g = lr_host_to_guest(view_of(t, e), hbuf);
+  if (!g) return NULL;
+  char *ss = lr_fsroot_to_session(fs_of(t, e), g);
+  free(g);
+  return ss;
+}
+
+static int resolve_mnt_target(lr_tracer_t *t, lr_tracee_t *e, int dirfd, unsigned long upath,
+                              int follow, int empty_path, char **out_sess, char **out_host, struct stat *out_st) {
+  *out_sess = *out_host = NULL;
+  char *raw = upath ? lr_read_str(e->pid, upath) : NULL;
+  if (upath && !raw) return -EFAULT;
+  int rc = 0;
+  char *sess = NULL, *host = NULL;
+  if (!raw || raw[0] == '\0') {
+    if (!empty_path) { free(raw); return -ENOENT; }
+    sess = session_of_fd(t, e, dirfd);
+    if (!sess) { free(raw); return -EBADF; }
+    host = lr_guest_to_host(cfg_of(t, e), sess);
+    if (!host) { free(raw); free(sess); return -ENOENT; }
+    if (live_stat(e->pid, dirfd, out_st) != 0) {
+      if ((follow ? stat(host, out_st) : lstat(host, out_st)) != 0) rc = -errno;
+    }
+  } else {
+    char *g = guest_abs_at(t, e, dirfd, raw);
+    if (!g) { free(raw); return -ENOMEM; }
+    char *cg = lr_canon(view_of(t, e), t->io, g, !follow);
+    free(g);
+    if (!cg) { free(raw); return -ENOMEM; }
+    sess = lr_fsroot_to_session(fs_of(t, e), cg);
+    host = lr_guest_to_host(view_of(t, e), cg);
+    free(cg);
+    if (!sess || !host) rc = -ENOMEM;
+    else if ((follow ? stat(host, out_st) : lstat(host, out_st)) != 0) rc = -errno;
+  }
+  free(raw);
+  if (rc) { free(sess); free(host); return rc; }
+  *out_sess = sess;
+  *out_host = host;
+  return 0;
+}
+
+static int do_open_tree_common(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int with_attr) {
+  unsigned int flags = (unsigned int)lr_arg(r, 2);
+  const unsigned int allowed = 1u /* OPEN_TREE_CLONE */ | (unsigned int)O_CLOEXEC |
+                               (unsigned int)AT_EMPTY_PATH | 0x800u /* AT_NO_AUTOMOUNT */ |
+                               0x8000u /* AT_RECURSIVE */ | 0x100u /* AT_SYMLINK_NOFOLLOW */;
+  if (flags & ~allowed) return -EINVAL;
+  if (!may_mount(t, e)) return -EPERM;
+  unsigned long set_mf = 0, clr_mf = 0, atime_mf = 0, prop = 0;
+  int has_atime = 0;
+  if (with_attr) {
+    int arc = parse_mount_attr(e->pid, lr_arg(r, 3), lr_arg(r, 4), &set_mf, &clr_mf, &has_atime, &atime_mf, &prop);
+    if (arc) return arc;
+  }
+  char *sess = NULL, *host = NULL;
+  struct stat st;
+  int rc = resolve_mnt_target(t, e, (int)lr_arg(r, 0), lr_arg(r, 1),
+                              !(flags & 0x100u), (flags & (unsigned int)AT_EMPTY_PATH) != 0,
+                              &sess, &host, &st);
+  if (rc) return rc;
+  int err = 0;
+  lr_mnt_tree_t *tr = lr_mnt_tree_clone(mnt_of(t, e), sess, host,
+                                        (flags & 0x8000u) != 0, S_ISDIR(st.st_mode), &err);
+  free(sess);
+  free(host);
+  if (!tr) return err ? err : -ENOMEM;
+  if (with_attr && (lr_arg(r, 3) || lr_arg(r, 4))) {
+    rc = lr_mnt_tree_setattr(tr, set_mf, clr_mf, has_atime, atime_mf, prop, (flags & 0x8000u) != 0);
+    if (rc) { lr_mnt_tree_free(tr); return rc; }
+  }
+  lr_mntfd_t *mf = mntfd_alloc(t, LR_MFD_TREE);
+  if (!mf) { lr_mnt_tree_free(tr); return -ENOMEM; }
+  mf->tree = tr;
+  rc = mntfd_retarget_open(e, r, mf, (flags & (unsigned int)O_CLOEXEC) != 0);
+  if (rc) return rc;
+  return 1; /* retargeted to openat */
+}
+
+static int do_fsopen(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r) {
+  if (!may_mount(t, e)) return -EPERM;
+  unsigned int flags = (unsigned int)lr_arg(r, 1);
+  if (flags & ~1u /* FSOPEN_CLOEXEC */) return -EINVAL;
+  char *fsname = lr_read_str(e->pid, lr_arg(r, 0));
+  if (!fsname) return -EFAULT;
+  int is_tmp = !strcmp(fsname, "tmpfs") || !strcmp(fsname, "ramfs");
+  const char *pd = pseudo_fs_dir(fsname);
+  if (!is_tmp && !pd) {
+    int kind = fs_type_kind(fsname);
+    free(fsname);
+    return kind == 0 ? -ENODEV : -EPERM;
+  }
+  lr_mntfd_t *mf = mntfd_alloc(t, LR_MFD_FSCTX);
+  if (!mf) { free(fsname); return -ENOMEM; }
+  mf->fsname = fsname;
+  mf->mode = !strcmp(fsname, "tmpfs") ? 01777u : 0755u;
+  int rc = mntfd_retarget_open(e, r, mf, (flags & 1u) != 0);
+  if (rc) return rc;
+  return 1;
+}
+
+static int do_fspick(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r) {
+  if (!may_mount(t, e)) return -EPERM;
+  unsigned int flags = (unsigned int)lr_arg(r, 2);
+  if (flags & ~0x0fu) return -EINVAL;
+  char *sess = NULL, *host = NULL;
+  struct stat st;
+  int rc = resolve_mnt_target(t, e, (int)lr_arg(r, 0), lr_arg(r, 1),
+                              !(flags & 0x2u), (flags & 0x8u) != 0,
+                              &sess, &host, &st);
+  free(host);
+  if (rc) { free(sess); return rc; }
+  lr_mntfd_t *mf = mntfd_alloc(t, LR_MFD_FSCTX);
+  if (!mf) { free(sess); return -ENOMEM; }
+  mf->is_pick = 1;
+  mf->pick_serial = mnt_of(t, e)->serial;
+  mf->pick_sess = sess;
+  rc = mntfd_retarget_open(e, r, mf, (flags & 1u) != 0);
+  if (rc) return rc;
+  return 1;
+}
+
+static int do_fsconfig(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r) {
+  int fd = (int)lr_arg(r, 0);
+  unsigned int cmd = (unsigned int)lr_arg(r, 1);
+  lr_mntfd_t *mf = mntfd_by_fd(e, fd);
+  if (!mf || mf->kind != LR_MFD_FSCTX) return -EINVAL;
+  if (cmd == 0 /* FSCONFIG_SET_FLAG */ || cmd == 1 /* FSCONFIG_SET_STRING */) {
+    char *key = lr_arg(r, 2) ? lr_read_str(e->pid, lr_arg(r, 2)) : NULL;
+    char *val = (cmd == 1 && lr_arg(r, 3)) ? lr_read_str(e->pid, lr_arg(r, 3)) : NULL;
+    if (!key) { free(val); return -EINVAL; }
+    if (!strcmp(key, "ro")) { mf->ro = 1; mf->has_ro = 1; }
+    else if (!strcmp(key, "rw")) { mf->ro = 0; mf->has_ro = 1; }
+    else if (!strcmp(key, "source") && val) { free(mf->source); mf->source = val; val = NULL; }
+    else if (!strcmp(key, "mode") && val) { mf->mode = (unsigned)strtoul(val, NULL, 8) & 07777u; mf->has_mode = 1; }
+    free(key);
+    free(val);
+    return 0;
+  }
+  if (cmd == 6 /* FSCONFIG_CMD_CREATE */ || cmd == 8 /* FSCONFIG_CMD_CREATE_EXCL */) {
+    if (mf->is_pick) return -EINVAL;
+    if (mf->created) return -EBUSY;
+    lr_userns_t *need_ns = e->cred.ns;
+    if (!strcmp(mf->fsname, "proc")) need_ns = e->pidns ? e->pidns->owner : NULL;
+    else if (!strcmp(mf->fsname, "sysfs")) need_ns = e->netns ? e->netns->owner : NULL;
+    else if (!strcmp(mf->fsname, "cgroup2")) need_ns = e->cgns ? e->cgns->owner : NULL;
+    if (!lr_creds_ns_capable(&e->cred, need_ns, LR_CAP_SYS_ADMIN)) return -EPERM;
+    if (!strcmp(mf->fsname, "tmpfs") || !strcmp(mf->fsname, "ramfs")) {
+      char dir[4096];
+      snprintf(dir, sizeof dir, "%s/m", t->tmp_dir);
+      mkdir(dir, 0700);
+      snprintf(dir, sizeof dir, "%s/m/%d-f%u", t->tmp_dir, (int)getpid(), ++g_fsopen_tmp_serial);
+      if (mkdir(dir, 0700) != 0 || chmod(dir, (mode_t)mf->mode) != 0) return -errno;
+      lr_tmpfs_t *tf = lr_tmpfs_new(dir);
+      if (!tf) { lr_rm_rf(dir); return -ENOMEM; }
+      tf->owner = lr_userns_ref(e->cred.ns);
+      tf->ro = mf->ro;
+      mf->tmp = tf;
+      mf->host = strdup(dir);
+      if (!mf->host) return -ENOMEM;
+    } else {
+      const char *pd = pseudo_fs_dir(mf->fsname);
+      if (!pd) return -ENODEV;
+      mf->host = lr_resolve(cfg_of(t, e), t->io, pd, 0);
+      if (!mf->host) return -ENOMEM;
+      mf->is_proc = !strcmp(mf->fsname, "proc");
+    }
+    mf->created = 1;
+    return 0;
+  }
+  if (cmd == 7 /* FSCONFIG_CMD_RECONFIGURE */) {
+    if (!mf->is_pick) {
+      if (!mf->created) return -EINVAL;
+      if (mf->tmp && mf->has_ro) mf->tmp->ro = mf->ro;
+      return 0;
+    }
+    lr_mnttab_t *pm = lr_mnt_by_serial(mf->pick_serial);
+    if (!pm || !mf->pick_sess) return -EINVAL;
+    long top = lr_mnt_top(pm, mf->pick_sess);
+    const char *at = top >= 0 ? mf->pick_sess : "/";
+    if (!lr_creds_ns_capable(&e->cred, lr_mnt_sb_owner_at(pm, at), LR_CAP_SYS_ADMIN)) return -EPERM;
+    unsigned long fl = lr_mnt_mflags_at(pm, at);
+    if (mf->has_ro) {
+      if (mf->ro) fl |= LR_MF_RDONLY;
+      else fl &= ~LR_MF_RDONLY;
+    }
+    lr_mnt_use_t *u = NULL;
+    size_t nu = (fl & LR_MF_RDONLY) ? collect_uses(t, &u) : 0;
+    int rc = lr_mnt_remount_x(pm, at, fl, 0, u, nu);
+    free(u);
+    return rc;
+  }
+  return -EOPNOTSUPP;
+}
+
+static int do_fsmount(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r) {
+  if (!may_mount(t, e)) return -EPERM;
+  int fs_fd = (int)lr_arg(r, 0);
+  unsigned int flags = (unsigned int)lr_arg(r, 1);
+  unsigned long attr_flags = lr_arg(r, 2);
+  if (flags & ~1u /* FSMOUNT_CLOEXEC */) return -EINVAL;
+  lr_mntfd_t *ctx = mntfd_by_fd(e, fs_fd);
+  if (!ctx || ctx->kind != LR_MFD_FSCTX || ctx->is_pick || !ctx->created || ctx->mounted) return -EINVAL;
+  unsigned long mf_bits = 0, atime_mf = 0;
+  int has_atime = 0;
+  int rc = mount_attr_bits_to_lr(attr_flags, &mf_bits, &has_atime, &atime_mf);
+  if (rc) return rc;
+  if (has_atime) mf_bits |= atime_mf;
+  if (ctx->ro) mf_bits |= LR_MF_RDONLY;
+  lr_mntopt_t opt = {
+    ctx->tmp, mf_bits, ctx->fsname,
+    ctx->source && ctx->source[0] ? ctx->source : ctx->fsname,
+    NULL, ctx->tmp ? 0 : lr_mnt_sb_at(mnt_of(t, e), pseudo_fs_dir(ctx->fsname) ? pseudo_fs_dir(ctx->fsname) : "/"),
+    {0, 0, 0}
+  };
+  lr_mnt_tree_t *tr = lr_mnt_tree_new_single(ctx->host, ctx->tmp ? LR_MNT_TMPFS : LR_MNT_BIND, &opt, 1);
+  if (!tr) return -ENOMEM;
+  lr_mntfd_t *mf = mntfd_alloc(t, LR_MFD_TREE);
+  if (!mf) { lr_mnt_tree_free(tr); return -ENOMEM; }
+  mf->tree = tr;
+  mf->is_proc = ctx->is_proc;
+  ctx->mounted = 1;
+  rc = mntfd_retarget_open(e, r, mf, (flags & 1u) != 0);
+  if (rc) return rc;
+  return 1;
+}
+
+static int do_mount_setattr(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r) {
+  if (!may_mount(t, e)) return -EPERM;
+  int dirfd = (int)lr_arg(r, 0);
+  unsigned long upath = lr_arg(r, 1);
+  unsigned int flags = (unsigned int)lr_arg(r, 2);
+  const unsigned int allowed = (unsigned int)AT_EMPTY_PATH | 0x100u /* AT_SYMLINK_NOFOLLOW */ |
+                               0x800u /* AT_NO_AUTOMOUNT */ | 0x8000u /* AT_RECURSIVE */;
+  if (flags & ~allowed) return -EINVAL;
+  unsigned long set_mf = 0, clr_mf = 0, atime_mf = 0, prop = 0;
+  int has_atime = 0;
+  int rc = parse_mount_attr(e->pid, lr_arg(r, 3), lr_arg(r, 4), &set_mf, &clr_mf, &has_atime, &atime_mf, &prop);
+  if (rc) return rc;
+  if (flags & (unsigned int)AT_EMPTY_PATH) {
+    char *raw = upath ? lr_read_str(e->pid, upath) : NULL;
+    int empty = !raw || raw[0] == '\0';
+    free(raw);
+    if (empty) {
+      lr_mntfd_t *mf = mntfd_by_fd(e, dirfd);
+      if (mf && mf->kind == LR_MFD_TREE && !mf->attached) {
+        return lr_mnt_tree_setattr(mf->tree, set_mf, clr_mf, has_atime, atime_mf, prop, (flags & 0x8000u) != 0);
+      }
+    }
+  }
+  char *sess = NULL, *host = NULL;
+  struct stat st;
+  rc = resolve_mnt_target(t, e, dirfd, upath, !(flags & 0x100u), (flags & (unsigned int)AT_EMPTY_PATH) != 0,
+                          &sess, &host, &st);
+  free(host);
+  if (rc) { free(sess); return rc; }
+  lr_mnt_use_t *u = NULL;
+  size_t nu = (set_mf & LR_MF_RDONLY) ? collect_uses(t, &u) : 0;
+  rc = lr_mnt_setattr(mnt_of(t, e), sess, set_mf, clr_mf, has_atime, atime_mf, prop, (flags & 0x8000u) != 0, u, nu);
+  free(u);
+  free(sess);
+  return rc;
+}
+
+static int do_move_mount(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r) {
+  if (!may_mount(t, e)) return -EPERM;
+  int fdirfd = (int)lr_arg(r, 0), tdirfd = (int)lr_arg(r, 2);
+  unsigned long fpath = lr_arg(r, 1), tpath = lr_arg(r, 3);
+  unsigned int flags = (unsigned int)lr_arg(r, 4);
+  if (flags & ~0x377u /* MOVE_MOUNT__MASK */) return -EINVAL;
+  if (flags & 0x100u /* MOVE_MOUNT_SET_GROUP */) return -EOPNOTSUPP;
+  if (!g_rec_on) { rec_reconcile(t); g_rec_on = 1; }
+  char *dsess = NULL, *dhost = NULL;
+  struct stat dst;
+  int rc = resolve_mnt_target(t, e, tdirfd, tpath, (flags & 0x10u) != 0, (flags & 0x40u) != 0,
+                              &dsess, &dhost, &dst);
+  free(dhost);
+  if (rc) { free(dsess); return rc; }
+  if (flags & 0x04u /* MOVE_MOUNT_F_EMPTY_PATH */) {
+    char *raw = fpath ? lr_read_str(e->pid, fpath) : NULL;
+    int empty = !raw || raw[0] == '\0';
+    free(raw);
+    if (empty) {
+      lr_mntfd_t *mf = mntfd_by_fd(e, fdirfd);
+      if (mf && mf->kind == LR_MFD_TREE && !mf->attached) {
+        lr_mnttab_t *m = mnt_of(t, e);
+        rc = lr_mnt_tree_attach(m, mf->tree, dsess, S_ISDIR(dst.st_mode), (flags & 0x200u) != 0);
+        if (!rc) {
+          mf->attached = 1;
+          if (mf->is_proc && e->pidns) {
+            long top = lr_mnt_top(m, dsess);
+            if (top >= 0) m->cfg->binds[top].pidview = e->pidns;
+          }
+        }
+        free(dsess);
+        return rc;
+      }
+    }
+  }
+  if (flags & 0x200u /* MOVE_MOUNT_BENEATH */) { free(dsess); return -EINVAL; }
+  char *ssess = NULL, *shost = NULL;
+  struct stat sst;
+  rc = resolve_mnt_target(t, e, fdirfd, fpath, (flags & 0x01u) != 0, (flags & 0x04u) != 0,
+                          &ssess, &shost, &sst);
+  free(shost);
+  if (!rc) rc = lr_mnt_move(mnt_of(t, e), ssess, dsess);
+  free(ssess);
+  free(dsess);
+  return rc;
+}
+
+static int read_mnt_id_req(pid_t pid, unsigned long uaddr, uint64_t *mnt_id, uint64_t *param) {
+  unsigned char buf[256];
+  if (!uaddr || lr_read_mem(pid, uaddr, buf, 24) != 0) return -EFAULT;
+  uint32_t sz, spare;
+  memcpy(&sz, buf, 4);
+  memcpy(&spare, buf + 4, 4);
+  if (sz < 24 || spare != 0) return -EINVAL;
+  if (sz > 4096) return -E2BIG;
+  if (sz > 24) {
+    size_t extra = sz - 24;
+    size_t chk = extra < sizeof buf ? extra : sizeof buf;
+    if (lr_read_mem(pid, uaddr + 24, buf, chk) != 0) return -EFAULT;
+    for (size_t i = 0; i < chk; i++)
+      if (buf[i] != 0) return -E2BIG;
+  }
+  unsigned char hdr[24];
+  if (lr_read_mem(pid, uaddr, hdr, 24) != 0) return -EFAULT;
+  memcpy(mnt_id, hdr + 8, 8);
+  memcpy(param, hdr + 16, 8);
+  return 0;
+}
+
+static long do_statmount(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r) {
+  unsigned long req_addr = lr_arg(r, 0), buf_addr = lr_arg(r, 1), bufsize = lr_arg(r, 2);
+  unsigned int flags = (unsigned int)lr_arg(r, 3);
+  if (flags != 0) return -EINVAL;
+  uint64_t mnt_id = 0, req_mask = 0;
+  int rc = read_mnt_id_req(e->pid, req_addr, &mnt_id, &req_mask);
+  if (rc) return rc;
+  lr_mnt_stat_t st;
+  rc = lr_mnt_stat(mnt_of(t, e), fs_of(t, e)->root, mnt_id, &st);
+  if (rc) return rc;
+  if (bufsize < 512) return -EOVERFLOW;
+
+  unsigned char out[512 + PATH_MAX * 2 + 128];
+  memset(out, 0, 512);
+  uint32_t soff = 0;
+  uint64_t got_mask = 0;
+  if (req_mask & 0x01ULL /* STATMOUNT_SB_BASIC */) {
+    memcpy(out + 16, &st.sb_dev_major, 4);
+    memcpy(out + 20, &st.sb_dev_minor, 4);
+    memcpy(out + 24, &st.sb_magic, 8);
+    memcpy(out + 32, &st.sb_flags, 4);
+    got_mask |= 0x01ULL;
+  }
+  if (req_mask & 0x02ULL /* STATMOUNT_MNT_BASIC */) {
+    memcpy(out + 40, &st.mnt_id, 8);
+    memcpy(out + 48, &st.mnt_parent_id, 8);
+    memcpy(out + 56, &st.mnt_id_old, 4);
+    memcpy(out + 60, &st.mnt_parent_id_old, 4);
+    memcpy(out + 64, &st.mnt_attr, 8);
+    memcpy(out + 72, &st.mnt_propagation, 8);
+    memcpy(out + 80, &st.mnt_peer_group, 8);
+    memcpy(out + 88, &st.mnt_master, 8);
+    got_mask |= 0x02ULL;
+  }
+  if (req_mask & 0x04ULL /* STATMOUNT_PROPAGATE_FROM */) {
+    memcpy(out + 96, &st.propagate_from, 8);
+    got_mask |= 0x04ULL;
+  }
+  if (req_mask & 0x20ULL /* STATMOUNT_FS_TYPE */) {
+    size_t l = strlen(st.fstype) + 1;
+    if (512 + soff + l > bufsize || 512 + soff + l > sizeof out) return -EOVERFLOW;
+    memcpy(out + 36, &soff, 4);
+    memcpy(out + 512 + soff, st.fstype, l);
+    soff += (uint32_t)l;
+    got_mask |= 0x20ULL;
+  }
+  if (req_mask & 0x08ULL /* STATMOUNT_MNT_ROOT */) {
+    size_t l = strlen(st.mnt_root) + 1;
+    if (512 + soff + l > bufsize || 512 + soff + l > sizeof out) return -EOVERFLOW;
+    memcpy(out + 104, &soff, 4);
+    memcpy(out + 512 + soff, st.mnt_root, l);
+    soff += (uint32_t)l;
+    got_mask |= 0x08ULL;
+  }
+  if (req_mask & 0x10ULL /* STATMOUNT_MNT_POINT */) {
+    size_t l = strlen(st.mnt_point) + 1;
+    if (512 + soff + l > bufsize || 512 + soff + l > sizeof out) return -EOVERFLOW;
+    memcpy(out + 108, &soff, 4);
+    memcpy(out + 512 + soff, st.mnt_point, l);
+    soff += (uint32_t)l;
+    got_mask |= 0x10ULL;
+  }
+  uint32_t total = 512u + soff;
+  memcpy(out, &total, 4);
+  memcpy(out + 8, &got_mask, 8);
+  return lr_write_mem(e->pid, buf_addr, out, total) == 0 ? 0 : -EFAULT;
+}
+
+static long do_listmount(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r) {
+  unsigned long req_addr = lr_arg(r, 0), ids_addr = lr_arg(r, 1), nr = lr_arg(r, 2);
+  unsigned int flags = (unsigned int)lr_arg(r, 3);
+  if (flags & ~1u /* LISTMOUNT_REVERSE */) return -EINVAL;
+  uint64_t mnt_id = 0, last_id = 0;
+  int rc = read_mnt_id_req(e->pid, req_addr, &mnt_id, &last_id);
+  if (rc) return rc;
+  if (nr == 0) return 0;
+  size_t cap = nr > 4096 ? 4096 : (size_t)nr;
+  uint64_t *ids = malloc(cap * sizeof *ids);
+  if (!ids) return -ENOMEM;
+  ssize_t got = lr_mnt_list(mnt_of(t, e), fs_of(t, e)->root, mnt_id, last_id, (flags & 1u) != 0, ids, cap);
+  if (got > 0 && lr_write_mem(e->pid, ids_addr, ids, (size_t)got * sizeof *ids) != 0) got = -EFAULT;
+  free(ids);
+  return (long)got;
+}
+
 static void uns_free_all(void); /* 用户命名空间那一段 */
 void lr_syscalls_free(lr_tracer_t *t) {
   (void)t;
@@ -4115,6 +4906,7 @@ void lr_syscalls_free(lr_tracer_t *t) {
   lr_path_dir_pref = NULL;
   l2s_fd_free_all();
   uns_free_all();
+  mntfd_free_all();
 }
 
 /* /proc/<self|thread-self|pid>/ns/mnt（pid 是我们跟着的）→ 那个进程所在命名空间的替身（follow：文件；不跟：链接）。malloc；不是这条 NULL */
@@ -4452,6 +5244,10 @@ static int idf_enter(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, unsigned long
         size_t k = 0;
         while (k < got && k < LR_UTS_LEN && buf[k] && buf[k] != '\n') k++;
         if (at == 0 && f->uts) {
+          if (t->ipcd && f->uts == t->uts0) {
+            long urc = lr_ipcd_uts_set(t->ipcd, &e->cred, f->which == 5, buf, k);
+            if (urc != 0) { res = urc; goto idf_done; }
+          }
           char *dst = f->which == 4 ? f->uts->nodename : f->uts->domainname;
           memcpy(dst, buf, k);
           dst[k] = 0;
@@ -4464,6 +5260,7 @@ static int idf_enter(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, unsigned long
         if (res > 0) res = (long)total;
       }
     }
+idf_done:
     if (t->verbose >= 2) fprintf(stderr, "leanroot: pid %d 写第 %d 个（%zu 字节）→ %ld\n", e->pid, f->which, total, res);
     noop(e->pid, r, res, pending);
     return 1;
@@ -4515,21 +5312,17 @@ static void idf_exit(lr_tracer_t *t, lr_tracee_t *e, long rc, int ran) {
 /* /proc/<self|thread-self|pid>[/task/<tid>]/<uid_map|gid_map|projid_map|setgroups|status|cgroup|timens_offsets>、/proc/sys/kernel/<hostname|domainname>：
    是哪个进程的哪一个（号见 idf_t；status 6、cgroup 7、timens_offsets 8）。不是 NULL */
 static const lr_nsobj_t *g_idpath_view; /* proc_idpath 刚认出来的那个路径落在哪一层的 proc 上 */
-static lr_tracee_t *proc_idpath(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int path_arg, int *which) {
+static lr_tracee_t *proc_idpath(lr_tracer_t *t, lr_tracee_t *e, long dirfd, const char *raw, const char *pre_canon, int *which) {
   g_idpath_view = NULL;
-  char *g = lr_read_str(e->pid, lr_arg(r, path_arg));
-  if (!g) return NULL;
-  const char *last = strrchr(g, '/'); /* 先便宜地筛（每个 open 都过这里） */
-  last = last ? last + 1 : g;
+  const char *probe = pre_canon ? pre_canon : raw;
+  if (!probe) return NULL;
+  const char *last = strrchr(probe, '/'); /* Fast basename filter (called on every open). */
+  last = last ? last + 1 : probe;
   if (strcmp(last, "uid_map") && strcmp(last, "gid_map") && strcmp(last, "projid_map") && strcmp(last, "setgroups") && strcmp(last, "status") &&
       strcmp(last, "cgroup") && strcmp(last, "hostname") && strcmp(last, "domainname") && strcmp(last, "timens_offsets")) {
-    free(g);
     return NULL;
   }
-  char *abs = guest_abs_at(t, e, path_arg == 1 ? (long)(int)lr_arg(r, 0) : AT_FDCWD, g);
-  free(g);
-  char *c = abs ? lr_canon(view_of(t, e), t->io, abs, 0) : NULL;
-  free(abs);
+  char *c = open_canon_guest(t, e, dirfd, raw, pre_canon);
   if (!c) return NULL;
   if (!strcmp(c, "/proc/sys/kernel/hostname") || !strcmp(c, "/proc/sys/kernel/domainname")) {
     *which = c[17] == 'h' ? 4 : 5;
@@ -4609,19 +5402,60 @@ static lr_nsobj_t *misc_of(lr_tracer_t *t, lr_tracee_t *e, int type);           
 static lr_nsobj_t *time_for_children(lr_tracer_t *t, lr_tracee_t *e);                /* time 那一段 */
 static char *synth_cgroup(lr_tracer_t *t, lr_tracee_t *reader, lr_tracee_t *who);
 
+static char *rewrite_status_fields(char *base, int set_tracer, pid_t tracer_pid, int set_stopped) {
+  if (!base) return NULL;
+  size_t cap = strlen(base) + 96;
+  char *out = malloc(cap);
+  if (!out) { free(base); return NULL; }
+  size_t w = 0;
+  for (char *line = base, *nl; line && *line; line = nl) {
+    nl = strchr(line, '\n');
+    if (nl) *nl++ = 0;
+    if (set_tracer && !strncmp(line, "TracerPid:", 10)) {
+      w += (size_t)snprintf(out + w, cap - w, "TracerPid:\t%d\n", (int)(tracer_pid > 0 ? tracer_pid : 0));
+    } else if (set_stopped && !strncmp(line, "State:", 6)) {
+      w += (size_t)snprintf(out + w, cap - w, "State:\tt (tracing stop)\n");
+    } else {
+      w += (size_t)snprintf(out + w, cap - w, "%s\n", line);
+    }
+    if (w >= cap) w = cap - 1;
+  }
+  free(base);
+  return out;
+}
+
+static char *read_status_tracer_only(lr_tracee_t *who, pid_t tracer_pid, int stopped) {
+  char hp[64];
+  snprintf(hp, sizeof hp, "/proc/%d/status", (int)who->pid);
+  char *base = read_whole(hp);
+  if (!base) return NULL;
+  return rewrite_status_fields(base, 1, tracer_pid, stopped);
+}
+
 /* open 一族的入口：上面那几个文件换成合成的 / 替身。回 1 = 换了（这条已经是宿主路径，跳过翻译）；0 不归这里管；负数 = -errno */
-static int open_proc_ids(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int path_arg, int flags_arg) {
-  if (!t->cli->fake_root) return 0;
+static int open_proc_ids(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, long dirfd, int path_arg, long fl, const char *pre_canon) {
+  char *raw = pre_canon ? NULL : lr_read_str(e->pid, lr_arg(r, path_arg));
+  if (!pre_canon && !raw) return 0;
   int which = -1;
-  lr_tracee_t *who = proc_idpath(t, e, r, path_arg, &which);
+  lr_tracee_t *who = proc_idpath(t, e, dirfd, raw, pre_canon, &which);
+  free(raw);
   if (!who) return 0;
-  const long fl = (long)lr_arg(r, flags_arg);
+  if (!t->cli->fake_root && !(t->ipcd && !e->uts && (which == 4 || which == 5)) && which != 6) return 0;
   const int acc = (int)(fl & O_ACCMODE);
   char *text = NULL;
   idf_t *f = NULL;
   char line[80];
   lr_nsobj_t *uts = which == 4 || which == 5 ? misc_of(t, e, LR_NS_UTS) : NULL;
-  if (uts) snprintf(line, sizeof line, "%s\n", which == 4 ? uts->nodename : uts->domainname);
+  if (uts) {
+    if (t->ipcd && !e->uts) {
+      char nn[LR_IPCD_UTS_LEN + 1], dn[LR_IPCD_UTS_LEN + 1];
+      if (lr_ipcd_uts_get(t->ipcd, nn, dn) == 0) {
+        memcpy(uts->nodename, nn, sizeof uts->nodename);
+        memcpy(uts->domainname, dn, sizeof uts->domainname);
+      }
+    }
+    snprintf(line, sizeof line, "%s\n", which == 4 ? uts->nodename : uts->domainname);
+  }
   if (which == 8) { /* timens_offsets：那个进程孩子进的那一个；带着写开的照 proc 的 0644 判，写的时候照开的人的能力（内核 file_ns_capable） */
     lr_nsobj_t *tn = time_for_children(t, who);
     char o[160];
@@ -4639,10 +5473,18 @@ static int open_proc_ids(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int path_
     if (acc != O_WRONLY) text = strdup(o);
   } else if (which == 6 || which == 7) {
     if (acc != O_RDONLY) return 0; /* 往 status / cgroup 里写：交给宿主（它说什么就是什么） */
-    text = which == 6 ? synth_status(e, who) : synth_cgroup(t, e, who);
-    if (which == 6) /* 号照这个 proc 那一层（最外面那一层也要：在里面那几层的进程的 NSpid 有好几个号；TracerPid 是 leanroot 的 ——） */
-      text = lr_pidns_fix_status(g_idpath_view, lr_tgid_of(who->pid) > 0 ? lr_tgid_of(who->pid) : who->pid, who->pid, text);
-    if (!text && which == 7) return 0; /* 最初那个 cgroup 命名空间：宿主的原样 */
+    if (which == 6 && !t->cli->fake_root) {
+      text = read_status_tracer_only(who, lr_gptrace_tracer_of(who), lr_gptrace_is_stopped(who));
+      if (!text) return 0;
+    } else {
+      text = which == 6 ? synth_status(e, who) : synth_cgroup(t, e, who);
+      if (which == 6) { /* 号照这个 proc 那一层（最外面那一层也要：在里面那几层的进程的 NSpid 有好几个号；TracerPid 报虚拟调试器） */
+        if (lr_gptrace_is_stopped(who)) text = rewrite_status_fields(text, 0, 0, 1);
+        text = lr_pidns_fix_status(g_idpath_view, lr_tgid_of(who->pid) > 0 ? lr_tgid_of(who->pid) : who->pid, who->pid,
+                                   lr_gptrace_tracer_of(who), text);
+      }
+      if (!text && which == 7) return 0; /* 最初那个 cgroup 命名空间：宿主的原样 */
+    }
   } else if (acc == O_RDONLY) {
     text = uts ? strdup(line) : which == 3 ? strdup(lr_userns_show_setgroups(who->cred.ns)) : lr_userns_show_map(who->cred.ns, which, e->cred.ns);
   } else {
@@ -4976,6 +5818,8 @@ static const uint32_t timens_stub[42] = {
     0xd65f03c0u, 0xd503201fu, 0x454e5321u, 0x5054494du, 0, 0, 0, 0, 0, 0, 0, 0,
 };
 enum { TIMENS_STUB_MONO = 0x88, TIMENS_STUB_BOOT = 0x98 };
+#elif defined(__riscv) && (__riscv_xlen == 64)
+/* riscv64 uses the 3-instruction trap-back stub below rather than an inline table. */
 #else
 static const unsigned char timens_stub[136] = {
     0x48, 0xba, 0x21, 0x53, 0x4e, 0x45, 0x4d, 0x49, 0x54, 0x50, 0xb8, 0xe4, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x85, 0xc0, 0x75, 0x4f, 0x48,
@@ -4986,6 +5830,7 @@ static const unsigned char timens_stub[136] = {
 };
 enum { TIMENS_STUB_MONO = 0x68, TIMENS_STUB_BOOT = 0x78 };
 #endif
+#if !(defined(__riscv) && (__riscv_xlen == 64))
 static void timens_stub_fill(unsigned char *out, long long mono, long long boot) {
   memcpy(out, timens_stub, sizeof timens_stub);
   const long long v[2] = {mono, boot};
@@ -4996,6 +5841,7 @@ static void timens_stub_fill(unsigned char *out, long long mono, long long boot)
     memcpy(out + (k ? TIMENS_STUB_BOOT : TIMENS_STUB_MONO), pair, sizeof pair);
   }
 }
+#endif
 static void timens_vdso(lr_tracer_t *t, lr_tracee_t *e) {
   const long long want0 = e->tns ? e->tns->toff[0] : 0, want1 = e->tns ? e->tns->toff[1] : 0;
   if (e->vdso_patched >= 2) return;                                                    /* 三条指令的（停下来加）、换不成的：不再试 */
@@ -5062,6 +5908,10 @@ static void timens_vdso(lr_tracer_t *t, lr_tracee_t *e) {
 #if defined(__aarch64__)
         if (strcmp(nm, "__kernel_clock_gettime")) continue;
         static const uint32_t stub[3] = { 0xd2800e28u /* mov x8, #113（clock_gettime） */, 0xd4000001u /* svc #0 */, 0xd65f03c0u /* ret */ };
+#elif defined(__riscv) && (__riscv_xlen == 64)
+        if (strcmp(nm, "__vdso_clock_gettime")) continue;
+        /* li a7, 113 (__NR_clock_gettime); ecall; ret */
+        static const uint32_t stub[3] = { 0x07100893u, 0x00000073u, 0x00008067u };
 #else
         if (strcmp(nm, "__vdso_clock_gettime") && strcmp(nm, "clock_gettime")) continue;
         static const unsigned char stub[8] = { 0xb8, 0xe4, 0x00, 0x00, 0x00 /* mov eax, 228（clock_gettime） */, 0x0f, 0x05 /* syscall */, 0xc3 /* ret */ };
@@ -5071,13 +5921,16 @@ static void timens_vdso(lr_tracer_t *t, lr_tracee_t *e) {
         for (int k = 0; k < nseen; k++) dup |= seen[k] == at;
         if (dup || at + sizeof stub > len || nseen == 4) continue;
         seen[nseen++] = at;
+#if !(defined(__riscv) && (__riscv_xlen == 64))
         if (sy[i].st_size >= sizeof timens_stub && at + sizeof timens_stub <= len) { /* 放得下那一段 */
           unsigned char full[sizeof timens_stub];
           timens_stub_fill(full, want0, want1);
           /* 已经是那一段的只改后面的偏移（同一个地址空间别的线程可能正在里面跑：指令不动） */
           const size_t from = had == 1 ? TIMENS_STUB_MONO : 0;
           if (lr_write_mem(e->pid, lo + at + from, full + from, sizeof full - from) == 0) done++, full_ok++;
-        } else if (had != 1 && lr_write_mem(e->pid, lo + at, stub, sizeof stub) == 0) {
+        } else
+#endif
+        if (had != 1 && lr_write_mem(e->pid, lo + at, stub, sizeof stub) == 0) {
           done++;
         }
       }
@@ -5252,6 +6105,12 @@ static void timens_exit(lr_tracee_t *e, long rc) {
 }
 
 /* setns 进 UTS / IPC / cgroup 的替身（不是替身返回 0）：类型对不上 EINVAL；要在它归的那一层、自己这一层都有能力（EPERM） */
+static void misc_set(lr_tracer_t *t, lr_tracee_t *e, int type, lr_nsobj_t *n) {
+  if (type == LR_NS_IPC) lr_sysvipc_leave(t, e);
+  lr_nsobj_t **sl = misc_slot(e, type);
+  lr_nsobj_unref(*sl);
+  *sl = lr_nsobj_ref(n);
+}
 static int setns_misc(lr_tracer_t *t, lr_tracee_t *e, int fd, int type, int *rc) {
   lr_nsobj_t *o = misc_by_fd(e, fd);
   if (!o) return 0;
@@ -5272,7 +6131,140 @@ static int setns_misc(lr_tracer_t *t, lr_tracee_t *e, int fd, int type, int *rc)
     return 1;
   }
   *rc = (int)lr_creds_setns_ok(&e->cred, o->owner);
-  if (*rc == 0) misc_install(t, e, lr_nsobj_ref(o));
+  /* Restore NULL when re-entering an initial namespace placeholder so
+     initial IPC/net/UTS/cgroup state is not confused with a child namespace. */
+  if (*rc == 0) misc_set(t, e, o->type, o == g_init_ns[misc_idx(o->type)] ? NULL : o);
+  return 1;
+}
+
+#define LR_CLONE_ALL_NS (LR_CLONE_NEWNS | LR_CLONE_NEWUSER | LR_CLONE_NEWPID | LR_CLONE_NEWNET | \
+                         LR_NS_UTS | LR_NS_IPC | LR_NS_CGROUP | LR_NS_TIME)
+
+/* Detect whether fd is a pidfd (Linux 5.8+ setns(2)) and resolve its target tracee.
+ * Returns 1 if fd is a pidfd (*out is NULL if the process exited or is untraced), 0 otherwise. */
+static int pidfd_target(lr_tracer_t *t, lr_tracee_t *e, int fd, lr_tracee_t **out) {
+  if (out) *out = NULL;
+  if (fd < 0) return 0;
+  char link[64], buf[64];
+  snprintf(link, sizeof link, "/proc/%d/fd/%d", (int)e->pid, fd);
+  ssize_t n = readlink(link, buf, sizeof buf - 1);
+  if (n <= 0) return 0;
+  buf[n] = '\0';
+  if (strcmp(buf, "anon_inode:[pidfd]") != 0) return 0;
+  char p[64], line[128];
+  snprintf(p, sizeof p, "/proc/%d/fdinfo/%d", (int)e->pid, fd);
+  FILE *f = fopen(p, "r");
+  long pid = 0;
+  while (f && fgets(line, sizeof line, f))
+    if (!strncmp(line, "Pid:", 4)) { pid = strtol(line + 4, NULL, 10); break; }
+  if (f) fclose(f);
+  if (pid > 0 && out) {
+    lr_tracee_t *q = lr_tracee_find(&t->tracees, (pid_t)pid);
+    if (q && !q->exited) *out = q;
+  }
+  return 1;
+}
+
+/* Atomically join the namespaces specified by nstype via a pidfd (setns(2)).
+ * Validates all requested namespaces (starting with CLONE_NEWUSER) and allocates
+ * mount-namespace state before mutating any caller state. */
+static int setns_pidfd(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, lr_tracee_t *target, int nstype, long *pending) {
+  if (nstype == 0 || ((unsigned)nstype & ~LR_CLONE_ALL_NS)) {
+    noop(e->pid, r, -EINVAL, pending);
+    return 1;
+  }
+  if (!target) {
+    noop(e->pid, r, -ESRCH, pending);
+    return 1;
+  }
+  lr_creds_t eff = {0};
+  if (lr_creds_copy(&eff, &e->cred) != 0) {
+    noop(e->pid, r, -ENOMEM, pending);
+    return 1;
+  }
+  int rc = 0;
+  int multi = threads_of(tg_of(e)) > 1;
+  lr_mnttab_t *tm = NULL;
+  lr_fsroot_t *nf = NULL;
+  const char *nr = NULL;
+  unsigned long chdir_arg = 0;
+
+  /* Phase 1: validate every requested namespace before mutating anything. */
+  if (nstype & (int)LR_CLONE_NEWUSER) {
+    if (target->cred.ns == e->cred.ns || multi) { rc = -EINVAL; goto fail; }
+    rc = (int)lr_creds_setns_user(&eff, target->cred.ns);
+    if (rc) goto fail;
+  }
+  if (nstype & (int)LR_CLONE_NEWNS) {
+    tm = mnt_of(t, target);
+    if (!lr_creds_ns_capable(&eff, tm->uowner, LR_CAP_SYS_ADMIN) ||
+        !lr_creds_capable(&eff, LR_CAP_SYS_CHROOT) ||
+        !lr_creds_capable(&eff, LR_CAP_SYS_ADMIN)) { rc = -EPERM; goto fail; }
+    if (multi) { rc = -EINVAL; goto fail; }
+  }
+  static const int MISC_TY[] = { LR_NS_UTS, LR_NS_IPC, LR_NS_CGROUP, (int)LR_CLONE_NEWNET };
+  for (int i = 0; i < 4; i++) {
+    if (!(nstype & MISC_TY[i])) continue;
+    lr_nsobj_t *o = misc_of(t, target, MISC_TY[i]);
+    rc = (int)lr_creds_setns_ok(&eff, o ? o->owner : NULL);
+    if (rc) goto fail;
+  }
+  if (nstype & (int)LR_CLONE_NEWPID) {
+    rc = (int)lr_pidns_setns_ok(&eff, e->pidns, target->pidns);
+    if (rc) goto fail;
+  }
+  if (nstype & LR_NS_TIME) {
+    if (multi) { rc = -EUSERS; goto fail; }
+    lr_nsobj_t *to = misc_of(t, target, LR_NS_TIME);
+    rc = (int)lr_timens_setns_ok(&eff, to);
+    if (rc) goto fail;
+  }
+  if (nstype & (int)LR_CLONE_NEWNS) {
+    nr = tm->nsroot ? tm->nsroot : "/";
+    nf = lr_fsroot_new(nr);
+    char *h = lr_guest_to_host(tm->cfg, nr);
+    chdir_arg = h ? lr_tracee_scratch_put(e, h, strlen(h) + 1) : 0;
+    free(h);
+    if (!nf || !chdir_arg) { rc = -ENOMEM; goto fail; }
+  }
+
+  /* Phase 2: commit all validated namespace transitions. */
+  if (nstype & (int)LR_CLONE_NEWUSER) {
+    lr_creds_free(&e->cred);
+    e->cred = eff;
+  } else {
+    lr_creds_free(&eff);
+  }
+  for (int i = 0; i < 4; i++) {
+    if (nstype & MISC_TY[i]) misc_set(t, e, MISC_TY[i], *misc_slot(target, MISC_TY[i]));
+  }
+  if (nstype & (int)LR_CLONE_NEWPID) {
+    lr_nsobj_unref(e->pidns_c);
+    e->pidns_c = lr_nsobj_ref(target->pidns);
+  }
+  if (nstype & LR_NS_TIME) {
+    timens_install(t, e, target->tns);
+  }
+  if (nstype & (int)LR_CLONE_NEWNS) {
+    lr_mntns_t *nn = tm->owner ? lr_mntns_ref(tm->owner) : NULL;
+    lr_mntns_unref(e->ns);
+    e->ns = nn;
+    lr_fsroot_unref(e->fs);
+    e->fs = nf;
+    free(e->cwd_guest);
+    e->cwd_guest = strdup(nr);
+    lr_set_arg(r, 0, chdir_arg);
+    retarget(e->pid, r, __NR_chdir);
+    *pending = 0;
+    return 1;
+  }
+  noop(e->pid, r, 0, pending);
+  return 1;
+
+fail:
+  lr_creds_free(&eff);
+  lr_fsroot_unref(nf);
+  noop(e->pid, r, rc, pending);
   return 1;
 }
 
@@ -5298,8 +6290,24 @@ static int ns_ioctl(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, long *pending)
   else if (req == 0xb704) {        /* NS_GET_OWNER_UID：只有用户命名空间有 */
     uint32_t uid = lr_creds_show(&e->cred, LR_ID_UID, uns ? uns->owner : 0);
     res = type != 0x10000000 ? -EINVAL : lr_write_mem(e->pid, lr_arg(r, 2), &uid, sizeof uid) == 0 ? 0 : -EFAULT;
+  } else if (req == 0xb702 && type == LR_NS_PID) {
+    /* NS_GET_PARENT on a PID namespace (ioctl_ns(2)): fail with EPERM at the
+     * initial namespace or when the parent lies outside the caller's PID ns. */
+    if (!o || o == g_init_ns[4] || o->plevel == 0) { noop(e->pid, r, -EPERM, pending); return 1; }
+    lr_nsobj_t *par = o->pparent;
+    if (!lr_pidns_covers(e->pidns, par)) { noop(e->pid, r, -EPERM, pending); return 1; }
+    lr_nsobj_t *pobj = par ? par : init_ns(t, LR_NS_PID);
+    if (!pobj || misc_placeholder(t, pobj) != 0) { noop(e->pid, r, -ENOMEM, pending); return 1; }
+    unsigned long a = lr_tracee_scratch_put(e, pobj->phfile, strlen(pobj->phfile) + 1);
+    if (!a) { noop(e->pid, r, -ENOMEM, pending); return 1; }
+    lr_set_arg(r, 0, (unsigned long)(long)AT_FDCWD);
+    lr_set_arg(r, 1, a);
+    lr_set_arg(r, 2, O_RDONLY | O_CLOEXEC);
+    lr_set_arg(r, 3, 0);
+    retarget(e->pid, r, __NR_openat);
+    return 1;
   } else if (req == 0xb702 && type != 0x10000000) {
-    res = -EINVAL; /* 只有用户（和 pid）命名空间有上一层 */
+    res = -EINVAL; /* Only user and PID namespaces have a parent namespace. */
   } else {
     if (type == 0x10000000) {
       if (!uns) { noop(e->pid, r, -EPERM, pending); return 1; } /* 最外面那一层：没有上一层 */
@@ -5328,6 +6336,10 @@ static long do_sethostname(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, int dom
   if (len > LR_UTS_LEN) return -EINVAL;
   char name[LR_UTS_LEN + 1];
   if (len && lr_read_mem(e->pid, lr_arg(r, 0), name, len) != 0) return -EFAULT;
+  if (t->ipcd && !e->uts) {
+    long urc = lr_ipcd_uts_set(t->ipcd, &e->cred, domain, name, len);
+    if (urc != 0) return urc;
+  }
   return lr_creds_set_uts(&e->cred, u, domain, name, len);
 }
 
@@ -5514,6 +6526,25 @@ static void own_created(const lr_tracee_t *e, const char *host) {
   const lr_owner_t o = lr_owner_new(&e->cred, has ? &po : NULL, pmode);
   if (lr_owner_is_default(&o)) lr_owner_mem_forget((uint64_t)st.st_dev, (uint64_t)st.st_ino); /* 归 root = 没记过的那样：不用写 */
   else own_set(host, 0, &st, &o);
+
+  if (!S_ISLNK(st.st_mode)) {
+    unsigned char dbuf[4 + LR_ACL_MAX_ENTRIES * 8];
+    ssize_t dn = getxattr(dir, LR_XATTR_MAPPED LR_ACL_XATTR_DEFAULT, dbuf, sizeof dbuf);
+    if (dn > 0) {
+      unsigned char abuf[4 + LR_ACL_MAX_ENTRIES * 8];
+      uint32_t cmode = e->own_has_mode ? (e->own_create_mode & 07777u) : (uint32_t)(st.st_mode & 07777u);
+      uint32_t out_mode = cmode;
+      int has_ext = 0;
+      long alen = lr_acl_inherit(dbuf, (size_t)dn, cmode, S_ISDIR(st.st_mode),
+                                 &out_mode, abuf, sizeof abuf, &has_ext);
+      if (alen > 0) {
+        uint32_t final_mode = (uint32_t)(st.st_mode & 07000u) | (out_mode & 0777u);
+        (void)chmod(host, (mode_t)final_mode);
+        if (has_ext) (void)setxattr(host, LR_XATTR_MAPPED LR_ACL_XATTR_ACCESS, abuf, (size_t)alen, 0);
+        if (S_ISDIR(st.st_mode)) (void)setxattr(host, LR_XATTR_MAPPED LR_ACL_XATTR_DEFAULT, dbuf, (size_t)dn, 0);
+      }
+    }
+  }
 }
 /* 翻译过的路径参数（已经是宿主的绝对路径）读回来；不是绝对路径的 NULL */
 static char *host_of_arg(lr_tracee_t *e, const lr_regs_t *r, int arg) {
@@ -5522,29 +6553,36 @@ static char *host_of_arg(lr_tracee_t *e, const lr_regs_t *r, int arg) {
   free(h);
   return NULL;
 }
-/* 入口（翻译之后）：这一下会新建 arg 那个名字（还不存在的话）—— 记下宿主路径，出口成了就记属主 */
-static int own_stash_new(lr_tracer_t *t, lr_tracee_t *e, const lr_regs_t *r, int arg) {
+/* Track a newly created entry for ownership assignment and default ACL inheritance. */
+static int own_stash_new_mode(lr_tracer_t *t, lr_tracee_t *e, const lr_regs_t *r, int arg,
+                              uint32_t mode, int has_mode) {
   if (!t->cli->fake_root) return 0;
   free(e->own_new);
   e->own_new = host_of_arg(e, r, arg);
+  e->own_create_mode = mode;
+  e->own_has_mode = has_mode;
   struct stat st;
   if (e->own_new && lstat(e->own_new, &st) == 0) { /* 已经有了：不是新建 */
     free(e->own_new);
     e->own_new = NULL;
   }
-  /* root（0 / 0）在不带 setgid 的目录里建的归 root —— 跟没记过的一样：出口不用停 */
+  /* Skip exit stop for root in a non-setgid dir only when no default ACL exists. */
   if (e->own_new && e->cred.uid.fs == 0 && e->cred.gid.fs == 0) {
     char dir[PATH_MAX];
     snprintf(dir, sizeof dir, "%s", e->own_new);
     char *sl = strrchr(dir, '/');
     if (sl && sl != dir) *sl = 0;
     else if (sl) sl[1] = 0;
-    if (stat(dir, &st) == 0 && !(st.st_mode & S_ISGID)) {
+    if (stat(dir, &st) == 0 && !(st.st_mode & S_ISGID) &&
+        getxattr(dir, LR_XATTR_MAPPED LR_ACL_XATTR_DEFAULT, NULL, 0) < 0) {
       free(e->own_new);
       e->own_new = NULL;
     }
   }
   return e->own_new != NULL;
+}
+static int own_stash_new(lr_tracer_t *t, lr_tracee_t *e, const lr_regs_t *r, int arg) {
+  return own_stash_new_mode(t, e, r, arg, 0, 0);
 }
 /* 入口（翻译之后）：要删掉 arg 那个名字 —— 它是内存那张表里记着的、最后一个名字的话，出口成了作废 */
 static int own_stash_gone(lr_tracer_t *t, lr_tracee_t *e, const lr_regs_t *r, int arg) {
@@ -5577,6 +6615,16 @@ static long own_chmod_check(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, const 
   long rc = lr_owner_chmod(&e->cred, has ? &cur : NULL, &m);
   if (!rc && m != (uint32_t)lr_arg(r, mode_arg)) lr_set_arg(r, mode_arg, m);
   if (!rc && g_nkeep) suid_keep_chmod(st.st_dev, st.st_ino, m); /* 写过的 setuid 文件：先补完，这一个以客体的 chmod 为准 */
+  if (!rc && !S_ISLNK(st.st_mode)) {
+    ssize_t an = follow ? getxattr(host, LR_XATTR_MAPPED LR_ACL_XATTR_ACCESS, NULL, 0)
+                        : lgetxattr(host, LR_XATTR_MAPPED LR_ACL_XATTR_ACCESS, NULL, 0);
+    if (an > 0) {
+      free(e->acl_chmod_host);
+      e->acl_chmod_host = strdup(host);
+      e->acl_chmod_follow = follow;
+      e->acl_chmod_mode = m;
+    }
+  }
   /* Android SELinux 禁 untrusted_app 对 devpts:chr_file 做 setattr（chmod），内核回 -EACCES 而非 -EPERM；
      入口 perm_check + own_chmod_check 已按 Linux DAC 放行且 stat 证为可达字符设备，出口遇 -EACCES 才装成功 */
   if (!rc && S_ISCHR(st.st_mode)) e->chmod_chr_ok = 1;
@@ -5601,16 +6649,15 @@ static long own_chown(lr_tracee_t *e, const char *host, int follow, uint32_t uid
   return 0;
 }
 
-/* ── 扩展属性里客体自己存不了的：security.*、trusted.*（文件能力 security.capability 在这里）──────────
-   宿主不许 App 设这两种（要能力）：客体设的存在宿主那个文件的 LR_XATTR_MAPPED + 原名 底下，读、删、列照 Linux 的规矩换回来
-   （creds.c 的 lr_xattr_*、lr_fcaps_*）；LR_XATTR_PRIV 开头的是我们自己的（属主……），客体看不见、动不了。user.* 照旧交给内核。
-   op：0 读、1 设、2 列、3 删。host / follow：那个文件在 tracer 这边怎么找（描述符的是 /proc/<pid>/fd/<n>）。不归这里管 → *handled = 0 */
+/* ── Mapped extended attributes: security.*, trusted.*, and POSIX ACLs ───────
+ * Stores privileged attributes under LR_XATTR_MAPPED + name on host files and
+ * hides LR_XATTR_PRIV attributes from guest processes. */
 #define LR_XATTR_SIZE_MAX 65536
 static long xattr_emulate(lr_tracee_t *e, int op, const char *host, int follow, unsigned long uname, unsigned long uval,
                           unsigned long size, int flags, int *handled) {
   *handled = 0;
   if (!host) return 0;
-  if (op == 2) { /* 列：宿主上的整张，换成客体看见的 */
+  if (op == 2) { /* listxattr */
     *handled = 1;
     ssize_t hn = follow ? listxattr(host, NULL, 0) : llistxattr(host, NULL, 0);
     if (hn < 0) return -errno;
@@ -5637,19 +6684,35 @@ static long xattr_emulate(lr_tracee_t *e, int op, const char *host, int follow, 
     return rc;
   }
   char *name = uname ? lr_read_str(e->pid, uname) : NULL;
-  if (!name) { /* 名字读不出来：交给内核（它回 EFAULT） */
-    return 0;
-  }
+  if (!name) return 0;
   char hname[320];
   const int kind = strlen(name) == 0 || strlen(name) > 255 ? 0 : lr_xattr_host_name(name, hname, sizeof hname);
-  if (kind == 0 || kind == -2) { /* user.*、system.*、坏名字：内核自己办 */
+  if (kind == 0 || kind == -2) {
     free(name);
     return 0;
   }
   *handled = 1;
   long rc = 0;
   unsigned char *buf = NULL;
-  if (kind == -1) { /* 我们自己的：看不见、动不了 */
+  const int is_acl_acc = !strcmp(name, LR_ACL_XATTR_ACCESS);
+  const int is_acl_def = !strcmp(name, LR_ACL_XATTR_DEFAULT);
+  const int is_acl = is_acl_acc || is_acl_def;
+  struct stat st;
+  if (is_acl) {
+    if ((follow ? stat(host, &st) : lstat(host, &st)) != 0) {
+      free(name);
+      return -errno;
+    }
+    if (S_ISLNK(st.st_mode)) {
+      free(name);
+      return -EOPNOTSUPP;
+    }
+    if (is_acl_def && !S_ISDIR(st.st_mode)) {
+      free(name);
+      return op == 1 ? -EACCES : -ENODATA;
+    }
+  }
+  if (kind == -1) {
     rc = op == 1 ? -EPERM : -ENODATA;
   } else if (op == 0) {
     if (!lr_xattr_may_read(&e->cred, name)) rc = -ENODATA;
@@ -5662,6 +6725,15 @@ static long xattr_emulate(lr_tracee_t *e, int op, const char *host, int follow, 
       long cn = lr_fcaps_from_disk(&e->cred, buf, (size_t)n, cv);
       if (cn < 0) rc = cn;
       else memcpy(buf, cv, (size_t)(n = cn));
+    } else if (!rc && is_acl) {
+      unsigned char *av = malloc((size_t)n);
+      if (!av) rc = -ENOMEM;
+      else {
+        long an = lr_acl_from_disk(&e->cred, buf, (size_t)n, av, (size_t)n);
+        if (an < 0) rc = an;
+        else memcpy(buf, av, (size_t)(n = an));
+        free(av);
+      }
     }
     if (!rc) {
       if (size > LR_XATTR_SIZE_MAX) size = LR_XATTR_SIZE_MAX;
@@ -5677,14 +6749,48 @@ static long xattr_emulate(lr_tracee_t *e, int op, const char *host, int follow, 
     buf = rc ? NULL : malloc(size ? size : 1);
     if (!rc && !buf) rc = -ENOMEM;
     if (!rc && size && lr_read_mem(e->pid, uval, buf, size) != 0) rc = -EFAULT;
-    if (!rc && strcmp(name, "security.capability")) rc = lr_xattr_may_write(&e->cred, has ? &o : NULL, name);
-    unsigned char cv[24];
-    if (!rc && !strcmp(name, "security.capability")) {
-      long cn = lr_fcaps_to_disk(&e->cred, has ? &o : NULL, buf, size, cv);
-      if (cn < 0) rc = cn;
-      else memcpy(buf, cv, (size_t)(size = (unsigned long)cn));
+    if (!rc && is_acl) {
+      int exists = (follow ? getxattr(host, hname, NULL, 0) : lgetxattr(host, hname, NULL, 0)) >= 0;
+      if ((flags & 1 /* XATTR_CREATE */) && exists) rc = -EEXIST;
+      else if ((flags & 2 /* XATTR_REPLACE */) && !exists) rc = -ENODATA;
+      if (!rc) {
+        size_t cap = size ? size : 4;
+        unsigned char *abuf = malloc(cap);
+        if (!abuf) rc = -ENOMEM;
+        else {
+          uint32_t new_mode = (uint32_t)(st.st_mode & 07777u);
+          int do_rm = 0;
+          long an = lr_acl_to_disk(&e->cred, has ? &o : NULL, is_acl_def, buf, size,
+                                   (uint32_t)(st.st_mode & 07777u), &new_mode, abuf, cap, &do_rm);
+          if (an < 0) {
+            rc = an;
+          } else {
+            if (is_acl_acc && new_mode != (uint32_t)(st.st_mode & 07777u)) {
+              if (chmod(host, (mode_t)new_mode) != 0) rc = -errno;
+            }
+            if (!rc) {
+              if (do_rm) {
+                if ((follow ? removexattr(host, hname) : lremovexattr(host, hname)) != 0 && errno != ENODATA)
+                  rc = -errno;
+              } else if ((follow ? setxattr(host, hname, abuf, (size_t)an, flags)
+                                 : lsetxattr(host, hname, abuf, (size_t)an, flags)) != 0) {
+                rc = -errno;
+              }
+            }
+          }
+          free(abuf);
+        }
+      }
+    } else {
+      if (!rc && strcmp(name, "security.capability")) rc = lr_xattr_may_write(&e->cred, has ? &o : NULL, name);
+      unsigned char cv[24];
+      if (!rc && !strcmp(name, "security.capability")) {
+        long cn = lr_fcaps_to_disk(&e->cred, has ? &o : NULL, buf, size, cv);
+        if (cn < 0) rc = cn;
+        else memcpy(buf, cv, (size_t)(size = (unsigned long)cn));
+      }
+      if (!rc && (follow ? setxattr(host, hname, buf, size, flags) : lsetxattr(host, hname, buf, size, flags)) != 0) rc = -errno;
     }
-    if (!rc && (follow ? setxattr(host, hname, buf, size, flags) : lsetxattr(host, hname, buf, size, flags)) != 0) rc = -errno;
   } else {
     lr_owner_t o;
     const int has = own_get(host, follow, &o, NULL);
@@ -5862,7 +6968,8 @@ long lr_syscall_chown(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r) {
   /* fchownat(dirfd, path, uid, gid, flags)：第 2、3 格；chown / lchown / fchown：第 1、2 格 */
   const unsigned long nr = lr_syscall(r);
   const int at = nr == __NR_fchownat;
-  /* 那个名字在只读的一层上：内核先回 EROFS（连 root 也是）。带路径的三个查；fchown 拿的是描述符，不查（见「管不到的」） */
+  /* Read-only mounts return -EROFS before permission checks; fchown and
+     fchownat(AT_EMPTY_PATH) check the mount captured at open time via fd_ro(). */
   int nofollow = at && ((int)lr_arg(r, 4) & 0x100 /* AT_SYMLINK_NOFOLLOW */);
 #ifdef __NR_lchown
   if (nr == __NR_lchown) nofollow = 1;
@@ -6538,11 +7645,14 @@ static int net_dest(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, lr_psock_t *p,
   } else {
     if (!sa_is_inet(sa, l) || (udp_only && p->proto != LR_NP_UDP)) return 0;
     uint16_t g = 0;
-    uint32_t src = 0;
-    long dr = lr_netns_dest_src(p->ns, p->proto, sa, l, &g, &src);
+    int sfam = 0;
+    uint8_t src[16];
+    long dr = lr_netns_dest_src6(p->ns, p->proto, sa, l, &g, &sfam, src);
     if (dr < 0) return (int)dr;
-    e->net_src = src; /* 照路由挑的来源地址：connect 的出口定下来、sendto 的当报给对面的来源 */
-    if (p->bound && udp_only) lr_netns_port_src(p->ino, src, 0);
+    e->net_src_fam = sfam;
+    memcpy(e->net_src6, src, 16);
+    e->net_src = sfam == 4 ? ((uint32_t)src[0] << 24 | (uint32_t)src[1] << 16 | (uint32_t)src[2] << 8 | src[3]) : 0;
+    if (p->bound && dr == 0) lr_netns_port_src6(p->ino, sfam, src, 0);
     if (!p->bound) {
       unsigned char o[LR_NET_SA_MAX];
       if (lr_read_mem(e->pid, addr, o, len) == 0 && net_autobind(t, e, r, p, fd, o, l, udp_only ? 2 : 0)) return 2; /* sendto 自动绑的报「任意」 */
@@ -7074,7 +8184,7 @@ static void net_exit(lr_tracer_t *t, lr_tracee_t *e, long rc) {
       if (p && (rc == 0 || rc == -EINPROGRESS)) {
         p->any = 0;
         p->gpeer = e->net_hole ? e->net_gport : 0;
-        lr_netns_port_src(p->ino, e->net_src, 1); /* 「任意」绑的（自动绑的）定成照路由挑的来源地址（走 veth 的 10.x 那些） */
+        lr_netns_port_src6(p->ino, e->net_src_fam, e->net_src6, 1);
         if (e->net_gsal) lr_netns_port_dst(p->ino, e->net_gsa, e->net_gsal); /* getpeername 报客体连的那个；接进来的那一头的本地地址也看它 */
       }
       break;
@@ -7442,6 +8552,8 @@ static int start_postlude_nlfilt(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, i
    · 严格模式：宿主上有我们的过滤器时内核不让进 —— 替它装一个一样意思的（prelude 5），碰了不许的我们 SIGKILL。 */
 #if defined(__aarch64__)
 #define LR_SEC_ARCH 0xc00000b7u
+#elif defined(__riscv) && (__riscv_xlen == 64)
+#define LR_SEC_ARCH 0xc00000f3u
 #else
 #define LR_SEC_ARCH 0xc000003eu
 #endif
@@ -7528,6 +8640,13 @@ static const lr_creds_t *perm_who(lr_tracer_t *t, const lr_tracee_t *e) {
 static long perm_st(const lr_creds_t *c, const char *host, const struct stat *st, int mask) {
   lr_owner_t o;
   const int has = own_lookup(host, 0, st, &o);
+  if (!S_ISLNK(st->st_mode)) {
+    unsigned char abuf[4 + LR_ACL_MAX_ENTRIES * 8];
+    ssize_t an = lgetxattr(host, LR_XATTR_MAPPED LR_ACL_XATTR_ACCESS, abuf, sizeof abuf);
+    if (an > 0) {
+      return lr_perm_acl(c, has ? &o : NULL, (uint32_t)st->st_mode, abuf, (size_t)an, mask);
+    }
+  }
   return lr_perm(c, has ? &o : NULL, (uint32_t)st->st_mode, mask);
 }
 static long perm_host(const lr_creds_t *c, const char *host, int mask) { /* 不在的交给后面报 */
@@ -7604,9 +8723,12 @@ static long perm_delete(const lr_creds_t *c, const char *host) { /* 删 / 改走
   if (!c || !host || lstat(host, &vs) != 0) return 0;
   host_dirname(host, d, sizeof d);
   if (stat(d, &ds) != 0) return 0;
+  long rc = perm_st(c, d, &ds, LR_MAY_WRITE | LR_MAY_EXEC);
+  if (rc) return rc;
+  if (!(ds.st_mode & 01000)) return 0;
   lr_owner_t dow, vow;
   const int hd = own_lookup(d, 0, &ds, &dow), hv = own_lookup(host, 0, &vs, &vow);
-  return lr_may_delete(c, hd ? &dow : NULL, (uint32_t)ds.st_mode, hv ? &vow : NULL);
+  return lr_may_delete(c, hd ? &dow : NULL, (uint32_t)ds.st_mode | 00777u, hv ? &vow : NULL);
 }
 /* 客体该能开、宿主却不给（属主位不够，文件是 App 自己的）：临时开出属主那几位，出口改回去 */
 static void perm_fix(lr_tracee_t *e, const char *host, int mask) {
@@ -7770,7 +8892,9 @@ static long perm_utimes(const lr_creds_t *c, const char *h, int expl) {
   struct stat st;
   if (!c || !h || lstat(h, &st) != 0) return 0;
   lr_owner_t o;
-  return lr_may_utimes(c, own_lookup(h, 0, &st, &o) ? &o : NULL, (uint32_t)st.st_mode, expl);
+  const int has = own_lookup(h, 0, &st, &o);
+  if (lr_may_utimes(c, has ? &o : NULL, (uint32_t)st.st_mode, 1) == 0) return 0;
+  return expl ? -EPERM : perm_st(c, h, &st, LR_MAY_WRITE);
 }
 /* utimensat 的 times：两个都是「现在」/「不改」的不算「给了具体时刻」 */
 static int times_explicit(lr_tracee_t *e, unsigned long ut) {
@@ -8067,6 +9191,59 @@ static long perm_enter(lr_tracer_t *t, lr_tracee_t *e, lr_regs_t *r, unsigned lo
   return rc;
 }
 
+static void capture_guest_auxv(lr_tracee_t *e, unsigned long sp) {
+  free(e->guest_auxv);
+  e->guest_auxv = NULL;
+  e->guest_auxv_len = 0;
+  if (!sp) return;
+  uint64_t argc = 0;
+  if (lr_read_mem(e->pid, sp, &argc, sizeof argc) != 0 || argc > 4096) return;
+  unsigned long cur = sp + (unsigned long)(1 + argc + 1) * sizeof(uint64_t);
+  if (cur <= sp) return;
+  uint64_t chunk[64];
+  int found_null = 0;
+  size_t env_seen = 0;
+  while (env_seen <= 8192 && !found_null) {
+    size_t want = sizeof chunk;
+    if (lr_read_mem(e->pid, cur, chunk, want) != 0) {
+      want = sizeof(uint64_t);
+      if (lr_read_mem(e->pid, cur, chunk, want) != 0) return;
+    }
+    size_t nw = want / sizeof(uint64_t);
+    for (size_t i = 0; i < nw; i++) {
+      env_seen++;
+      if (chunk[i] == 0) {
+        cur += (unsigned long)(i + 1) * sizeof(uint64_t);
+        found_null = 1;
+        break;
+      }
+      if (env_seen > 8192) return;
+    }
+    if (!found_null) cur += (unsigned long)nw * sizeof(uint64_t);
+  }
+  if (!found_null) return;
+  uint64_t pairs[128 * 2];
+  size_t npairs = 0;
+  while (npairs < 128) {
+    uint64_t kv[2] = { 0, 0 };
+    if (lr_read_mem(e->pid, cur, kv, sizeof kv) != 0) break;
+    pairs[npairs * 2] = kv[0];
+    pairs[npairs * 2 + 1] = kv[1];
+    npairs++;
+    cur += sizeof kv;
+    if (kv[0] == 0) break;
+  }
+  if (npairs > 0) {
+    size_t bytes = npairs * 2 * sizeof(uint64_t);
+    uint8_t *buf = malloc(bytes);
+    if (buf) {
+      memcpy(buf, pairs, bytes);
+      e->guest_auxv = buf;
+      e->guest_auxv_len = bytes;
+    }
+  }
+}
+
 int lr_syscall_enter(lr_tracer_t *t, lr_tracee_t *e) {
   own_set_current(t, e); /* own_proc、System V 记下的号 */
   lr_path_set_tracee(e->pid); /* 路径解析要知道是替谁解的（/proc/self/cwd、fd 后面还有段时，path.c） */
@@ -8075,6 +9252,11 @@ int lr_syscall_enter(lr_tracer_t *t, lr_tracee_t *e) {
   e->chmod_chr_ok = 0;
   free(e->op_guest); /* 上一回入口记下、没走到出口的（不会有；保险） */
   e->op_guest = NULL;
+  free(e->acl_chmod_host);
+  e->acl_chmod_host = NULL;
+  free(e->st_mnt_sess);
+  e->st_mnt_sess = NULL;
+  e->own_has_mode = 0;
   free(e->l2s_open_host);
   e->l2s_open_host = NULL;
   free(e->l2s_open_target);
@@ -8095,6 +9277,9 @@ int lr_syscall_enter(lr_tracer_t *t, lr_tracee_t *e) {
       e->in_loader = 0;
       unsigned long sa = lr_arg(&r, 1);
       unsigned long sl = lr_arg(&r, 2);
+      e->guest_sp = lr_arg(&r, 3);
+      e->guest_entry = lr_arg(&r, 4);
+      capture_guest_auxv(e, e->guest_sp);
       /* 上报的不像一块 mmap 出来的区（0、-errno —— 原来只排除了 -1，-ENOMEM 会被当成地址收下；
          没对齐、太大）就当没有：这个进程要翻译的系统调用一律回 ENOMEM，不去找别的内存凑合
          （tracee.h 的 lr_scratch_t）。现在的 loader mmap 失败自己就退了，走到这里的只有老 loader。 */
@@ -8104,7 +9289,10 @@ int lr_syscall_enter(lr_tracer_t *t, lr_tracee_t *e) {
       } else {
         lr_tracee_scratch_detach(e);
       }
-      /* 这条不用出口停（原来要：seccomp 在它的出口停上注入安装；现在子进程在 exec loader 之前自己装，tracer.c） */
+      if (e->gp_enter_exec) {
+        e->gp_enter_exec = 2;
+        needs_exit = 1;
+      }
     }
 #endif
     return needs_exit;
@@ -8154,9 +9342,49 @@ int lr_syscall_enter(lr_tracer_t *t, lr_tracee_t *e) {
   /* waitid 的 si_uid：出口换成孩子的假身份 */
   e->wait_info = 0;
   if (nr == __NR_waitid && t->cli->fake_root && lr_arg(&r, 2)) e->wait_info = lr_arg(&r, 2), needs_exit = 1;
+#ifdef __NR_ptrace
+  if (nr == __NR_ptrace) {
+    lr_gptrace_do_ptrace(t, e, &r, &pending);
+    e->pending_ret = pending;
+    (void)save_args(e, &r0, &r);
+    lr_setregs(e->pid, &r);
+    return 1;
+  }
+#endif
+  int gp_retargeted = 0;
+  if (
+#ifdef __NR_wait4
+      nr == __NR_wait4 ||
+#endif
+      nr == __NR_waitid) {
+    int gpw_ne = 0;
+    int gpw_rc = lr_gptrace_do_wait(t, e, &r, nr == __NR_waitid, &pending, &gpw_ne);
+    if (gpw_rc == 2) {
+      e->wait_info = 0;
+      e->pending_ret = LR_NO_PENDING;
+      return 1;
+    }
+    if (gpw_rc == 1) {
+      e->wait_info = 0;
+      e->pending_ret = pending;
+      (void)save_args(e, &r0, &r);
+      lr_setregs(e->pid, &r);
+      return 1;
+    }
+    if (gpw_ne) {
+      needs_exit = 1;
+      if (!e->gp_wait_echild_zero) gp_retargeted = 1;
+    }
+  }
   /* pid 命名空间：进了别的那一层的线程 —— 号照那一层翻（入口换参数、出口换结果）；当场答了的不进下面那一大段 */
   int pid_ne = 0, pid_done = 0;
-  if (e->pidns && t->cli->fake_root) {
+  if (gp_retargeted) {
+    if (e->pidns && t->cli->fake_root) {
+      e->pid_exit = 1;
+      pid_ne = 1;
+      if (nr == __NR_waitid) e->pid_buf = lr_arg(&r, 2);
+    }
+  } else if (e->pidns && t->cli->fake_root) {
     long pr = 0;
     if (lr_pidns_enter(t, e, &r, nr, &pr, &pid_ne)) {
       noop(e->pid, &r, pr, &pending);
@@ -8277,14 +9505,22 @@ int lr_syscall_enter(lr_tracer_t *t, lr_tracee_t *e) {
       break;
 
     case __NR_openat: {
-      int irc = open_proc_ids(t, e, &r, 1, 2); /* /proc/<pid>/uid_map、gid_map、setgroups、status（用户命名空间） */
+      long dirfd = (long)(int)lr_arg(&r, 0);
+      long fl = (long)lr_arg(&r, 2);
+      int irc = open_proc_ids(t, e, &r, dirfd, 1, fl, NULL); /* /proc/<pid>/uid_map、gid_map、setgroups、status（用户命名空间） */
       if (irc < 0) { noop(e->pid, &r, irc, &pending); break; }
       if (irc > 0) break;
-      int crc = cow_open(t, e, &r, 0, 1, (long)lr_arg(&r, 2), 2);
+      int crc = cow_open(t, e, &r, 0, 1, fl, 2);
       if (crc < 0) { noop(e->pid, &r, crc, &pending); break; }
-      if (!openat_procstat(t, e, &r, 1) && !open_proc_mounts(t, e, &r, 1) && !open_proc_sysvipc(t, e, &r, 1) && !open_proc_maps(t, e, &r, 1) && !open_proc_cmdline(t, e, &r, 1) &&
-          !open_proc_exe_or_loader(t, e, &r, 1, &needs_exit)) {
-        long fl = (long)lr_arg(&r, 2); /* cow_open 可能已经摘过 O_NOFOLLOW：读现在的 */
+      fl = (long)lr_arg(&r, 2); /* cow_open 可能已经摘过 O_NOFOLLOW：读现在的 */
+      if (!open_proc_kernel_release(t, e, &r, dirfd, 1, fl, NULL) &&
+          !openat_procstat(t, e, &r, dirfd, 1, fl, NULL) &&
+          !open_proc_mounts(t, e, &r, dirfd, 1, NULL) &&
+          !open_proc_sysvipc(t, e, &r, dirfd, 1, NULL) &&
+          !open_proc_maps(t, e, &r, dirfd, 1, fl, NULL) &&
+          !open_proc_cmdline(t, e, &r, dirfd, 1, fl, NULL) &&
+          !open_proc_auxv(t, e, &r, dirfd, 1, fl, NULL) &&
+          !open_proc_exe_or_loader(t, e, &r, dirfd, 1, NULL, &needs_exit)) {
         int fo = open_follows(t, e, &r, 0, 1, &fl);
         int mrc = open_mount_check(t, e, &r, 0, 1, fl, fo);
         if (mrc < 0) { noop(e->pid, &r, mrc, &pending); break; }
@@ -8295,7 +9531,7 @@ int lr_syscall_enter(lr_tracer_t *t, lr_tracee_t *e) {
         if (e->l2s_open_host) needs_exit = 1;
         perm_fix_arg(t, e, &r, 1, fl); /**/
         if (e->perm_fix) needs_exit = 1;
-        if ((fl & O_CREAT) && own_stash_new(t, e, &r, 1)) needs_exit = 1; /* 新建的归建的那个 */
+        if ((fl & O_CREAT) && own_stash_new_mode(t, e, &r, 1, (uint32_t)lr_arg(&r, 3), 1)) needs_exit = 1;
       }
       break;
     }
@@ -8333,11 +9569,9 @@ int lr_syscall_enter(lr_tracer_t *t, lr_tracee_t *e) {
     }
 #endif
     case __NR_openat2: {
-      /* openat2(dirfd, path, struct open_how *how, size)：how = { u64 flags; u64 mode; u64 resolve; }。
-         flags 照 open 一族办（open_follows）。resolve 里那四样**得在这边照客体语义做**，不能原样交给内核 ——
-         翻译之后给内核的是一条宿主上的绝对路径：RESOLVE_BENEATH 见了绝对路径一律 EXDEV（原来带这个标志的 openat2 没有一次成功的，实测）、
-         RESOLVE_IN_ROOT 把它当成相对 dirfd、RESOLVE_NO_SYMLINKS 撞上宿主路径里的链接（安卓的 /data/user/0）、RESOLVE_NO_XDEV 撞上宿主的挂载。
-         做完把这四位清掉、连同可能改过的 flags 抄一份 how 到 scratch。how 读不出来 / 大得不像话的原样交给内核（它会报 EFAULT / E2BIG / EINVAL）。 */
+      /* openat2(dirfd, path, struct open_how *how, size): how = { u64 flags; u64 mode; u64 resolve; }.
+         Emulate RESOLVE_{NO_XDEV,NO_SYMLINKS,BENEATH,IN_ROOT} in guest space before checking
+         /proc synthesis hooks so /proc redirections work identically under openat2(2). */
       unsigned long howp = lr_arg(&r, 2), hsz = lr_arg(&r, 3);
       unsigned char hb[256];
       if (!howp || hsz < 24 || hsz > sizeof hb || lr_read_mem(e->pid, howp, hb, hsz) != 0) {
@@ -8347,31 +9581,116 @@ int lr_syscall_enter(lr_tracer_t *t, lr_tracee_t *e) {
       uint64_t oflags, resolve;
       memcpy(&oflags, hb, 8);
       memcpy(&resolve, hb + 16, 8);
-      if (t->cli->link2symlink) {
-        int crc = cow_open(t, e, &r, 0, 1, (long)oflags, -1);
-        if (crc < 0) { noop(e->pid, &r, crc, &pending); break; }
-      }
+      long dirfd = (long)(int)lr_arg(&r, 0);
       long fl = (long)oflags;
       int fo = open_follows(t, e, &r, 0, 1, &fl);
-      {
-        int mrc = open_mount_check(t, e, &r, 0, 1, fl, fo);
-        if (mrc < 0) { noop(e->pid, &r, mrc, &pending); break; }
-      }
-      if (op_stash(t, e, &r, 0, 1, fo, 1)) needs_exit = 1;
-      if (!(resolve & LR_RESOLVE_IN_ROOT) && alias_dir_open_stash(t, e, &r, 0, 1, fl, fo)) needs_exit = 1;
       uint64_t nresolve = resolve;
-      if (resolve & LR_RESOLVE_EMULATED) {
-        int orc = openat2_confined(t, e, &r, fo, resolve);
-        if (orc < 0) { noop(e->pid, &r, orc, &pending); break; }
-        if (orc > 0) nresolve &= ~(uint64_t)LR_RESOLVE_EMULATED;
-        if (e->l2s_open_host) needs_exit = 1;
-        /* orc == 0：起点在客体外面，解不了 —— 整条原样交给内核（它相对那个真目录去解，四样约束也由它管） */
-      } else {
-        xlate_path_ex(t, e, &r, 1, fo, 1);
-        if (e->l2s_open_host) needs_exit = 1;
-        perm_fix_arg(t, e, &r, 1, fl); /**/
-        if (e->perm_fix) needs_exit = 1;
+      int use_emu = (resolve & LR_RESOLVE_EMULATED) != 0;
+      char *raw = NULL, *pre_c = NULL;
+      int orc = 0;
+      if (use_emu) {
+        raw = lr_read_str(e->pid, lr_arg(&r, 1));
+        if (raw && raw[0]) {
+          orc = openat2_resolve_guest(t, e, (int)dirfd, raw, fo, resolve, &pre_c);
+          if (orc < 0) {
+            free(raw);
+            noop(e->pid, &r, orc, &pending);
+            break;
+          }
+        }
       }
+      int can_proc = !use_emu || orc > 0;
+      int proc_handled = 0;
+      if (can_proc) {
+        int irc = open_proc_ids(t, e, &r, dirfd, 1, fl, pre_c);
+        if (irc < 0) {
+          free(pre_c);
+          free(raw);
+          noop(e->pid, &r, irc, &pending);
+          break;
+        }
+        if (irc > 0) proc_handled = 1;
+      }
+      if (!proc_handled && t->cli->link2symlink) {
+        int crc = cow_open(t, e, &r, 0, 1, fl, -1);
+        if (crc < 0) {
+          free(pre_c);
+          free(raw);
+          noop(e->pid, &r, crc, &pending);
+          break;
+        }
+      }
+      if (can_proc && !proc_handled) {
+        proc_handled =
+            open_proc_kernel_release(t, e, &r, dirfd, 1, fl, pre_c) ||
+            openat_procstat(t, e, &r, dirfd, 1, fl, pre_c) ||
+            open_proc_mounts(t, e, &r, dirfd, 1, pre_c) ||
+            open_proc_sysvipc(t, e, &r, dirfd, 1, pre_c) ||
+            open_proc_maps(t, e, &r, dirfd, 1, fl, pre_c) ||
+            open_proc_cmdline(t, e, &r, dirfd, 1, fl, pre_c) ||
+            open_proc_auxv(t, e, &r, dirfd, 1, fl, pre_c) ||
+            (!(fl & O_NOFOLLOW) && !(resolve & 0x02u /* RESOLVE_NO_MAGICLINKS */) &&
+             open_proc_exe_or_loader(t, e, &r, dirfd, 1, pre_c, &needs_exit));
+      }
+      if (proc_handled) {
+        lr_set_arg(&r, 0, (unsigned long)(long)AT_FDCWD);
+        if (use_emu) nresolve &= ~(uint64_t)LR_RESOLVE_EMULATED;
+      } else {
+        int mrc = open_mount_check(t, e, &r, 0, 1, fl, fo);
+        if (mrc < 0) {
+          free(pre_c);
+          free(raw);
+          noop(e->pid, &r, mrc, &pending);
+          break;
+        }
+        if (op_stash(t, e, &r, 0, 1, fo, 1)) needs_exit = 1;
+        if (!(resolve & LR_RESOLVE_IN_ROOT) && alias_dir_open_stash(t, e, &r, 0, 1, fl, fo)) needs_exit = 1;
+        if (use_emu) {
+          if (orc > 0 && pre_c) {
+            int dir_only = raw && ends_dir_only(raw);
+            char *h = lr_guest_to_host(view_of(t, e), pre_c);
+            if (h && dir_only) {
+              size_t hl = strlen(h);
+              if (hl > 0 && h[hl - 1] != '/') {
+                char *hs = realloc(h, hl + 2);
+                if (!hs) { free(h); h = NULL; }
+                else { h = hs; h[hl] = '/'; h[hl + 1] = '\0'; }
+              }
+            }
+            if (!h) {
+              free(pre_c);
+              free(raw);
+              noop(e->pid, &r, -ENOMEM, &pending);
+              break;
+            }
+            if (t->cli->link2symlink && fo) stash_l2s_if_link(t, e, h);
+            if (t->verbose >= 3) fprintf(stderr, "[tracer]   openat2 resolve=%#llx %s -> %s\n", (unsigned long long)resolve, raw ? raw : "", h);
+            unsigned long a = lr_tracee_scratch_put(e, h, strlen(h) + 1);
+            free(h);
+            if (a) {
+              lr_set_arg(&r, 1, a);
+              lr_set_arg(&r, 0, (unsigned long)(long)AT_FDCWD);
+              nresolve &= ~(uint64_t)LR_RESOLVE_EMULATED;
+            }
+            if (e->l2s_open_host) needs_exit = 1;
+            perm_fix_arg(t, e, &r, 1, fl);
+            if (e->perm_fix) needs_exit = 1;
+          }
+          /* orc == 0: base directory is outside guest; pass through untouched. */
+        } else {
+          xlate_path_ex(t, e, &r, 1, fo, 1);
+          if (e->l2s_open_host) needs_exit = 1;
+          perm_fix_arg(t, e, &r, 1, fl); /**/
+          if (e->perm_fix) needs_exit = 1;
+        }
+        if ((fl & O_CREAT) && (!use_emu || orc > 0)) {
+          uint64_t omode = 0;
+          memcpy(&omode, hb + 8, 8);
+          if (own_stash_new_mode(t, e, &r, 1, (uint32_t)omode, 1)) needs_exit = 1;
+        }
+      }
+      free(pre_c);
+      free(raw);
       if ((uint64_t)fl != oflags || nresolve != resolve) {
         uint64_t nf = (uint64_t)fl;
         memcpy(hb, &nf, 8);
@@ -8382,17 +9701,22 @@ int lr_syscall_enter(lr_tracer_t *t, lr_tracee_t *e) {
       break;
     }
 #ifdef __NR_open
-    case __NR_open: /* x86_64 才有（aarch64 没有这个号，只有 openat） */
-      {
-        int irc = open_proc_ids(t, e, &r, 0, 1);
-        if (irc < 0) { noop(e->pid, &r, irc, &pending); break; }
-        if (irc > 0) break;
-        int crc = cow_open(t, e, &r, -1, 0, (long)lr_arg(&r, 1), 1);
-        if (crc < 0) { noop(e->pid, &r, crc, &pending); break; }
-      }
-      if (!openat_procstat(t, e, &r, 0) && !open_proc_mounts(t, e, &r, 0) && !open_proc_sysvipc(t, e, &r, 0) && !open_proc_maps(t, e, &r, 0) && !open_proc_cmdline(t, e, &r, 0) &&
-          !open_proc_exe_or_loader(t, e, &r, 0, &needs_exit)) {
-        long fl = (long)lr_arg(&r, 1);
+    case __NR_open: { /* x86_64 才有（aarch64 没有这个号，只有 openat） */
+      long fl = (long)lr_arg(&r, 1);
+      int irc = open_proc_ids(t, e, &r, AT_FDCWD, 0, fl, NULL);
+      if (irc < 0) { noop(e->pid, &r, irc, &pending); break; }
+      if (irc > 0) break;
+      int crc = cow_open(t, e, &r, -1, 0, fl, 1);
+      if (crc < 0) { noop(e->pid, &r, crc, &pending); break; }
+      fl = (long)lr_arg(&r, 1);
+      if (!open_proc_kernel_release(t, e, &r, AT_FDCWD, 0, fl, NULL) &&
+          !openat_procstat(t, e, &r, AT_FDCWD, 0, fl, NULL) &&
+          !open_proc_mounts(t, e, &r, AT_FDCWD, 0, NULL) &&
+          !open_proc_sysvipc(t, e, &r, AT_FDCWD, 0, NULL) &&
+          !open_proc_maps(t, e, &r, AT_FDCWD, 0, fl, NULL) &&
+          !open_proc_cmdline(t, e, &r, AT_FDCWD, 0, fl, NULL) &&
+          !open_proc_auxv(t, e, &r, AT_FDCWD, 0, fl, NULL) &&
+          !open_proc_exe_or_loader(t, e, &r, AT_FDCWD, 0, NULL, &needs_exit)) {
         int fo = open_follows(t, e, &r, -1, 0, &fl);
         int mrc = open_mount_check(t, e, &r, -1, 0, fl, fo);
         if (mrc < 0) { noop(e->pid, &r, mrc, &pending); break; }
@@ -8403,9 +9727,10 @@ int lr_syscall_enter(lr_tracer_t *t, lr_tracee_t *e) {
         if (e->l2s_open_host) needs_exit = 1;
         perm_fix_arg(t, e, &r, 0, fl); /**/
         if (e->perm_fix) needs_exit = 1;
-        if ((fl & O_CREAT) && own_stash_new(t, e, &r, 0)) needs_exit = 1;
+        if ((fl & O_CREAT) && own_stash_new_mode(t, e, &r, 0, (uint32_t)lr_arg(&r, 2), 1)) needs_exit = 1;
       }
       break;
+    }
 #endif
 #ifdef __NR_creat
     case __NR_creat: /* x86_64 才有 */
@@ -8418,7 +9743,7 @@ int lr_syscall_enter(lr_tracer_t *t, lr_tracee_t *e) {
       if (op_stash(t, e, &r, -1, 0, 1, 1)) needs_exit = 1;
       xlate_path_ex(t, e, &r, 0, 1, 1);
       if (e->l2s_open_host) needs_exit = 1;
-      if (own_stash_new(t, e, &r, 0)) needs_exit = 1;
+      if (own_stash_new_mode(t, e, &r, 0, (uint32_t)lr_arg(&r, 1), 1)) needs_exit = 1;
       break;
 #endif
 #ifdef __NR_access
@@ -8435,7 +9760,7 @@ int lr_syscall_enter(lr_tracer_t *t, lr_tracee_t *e) {
       stash_stat(t, e, &r, 0, 1, 2);
       /* flags 在 arg3：AT_SYMLINK_NOFOLLOW(0x100) */
       /* 不跟最后一段的（lstat）：exe 那个链接本身 —— 不换成程序（原来 lstat 也报成普通文件） */
-      if (((int)lr_arg(&r, 3) & 0x100) || !xlate_proc_exe_path(t, e, &r, 1)) {
+      if (((int)lr_arg(&r, 3) & 0x100) || !xlate_proc_exe_path(t, e, &r, (long)(int)lr_arg(&r, 0), 1, NULL)) {
         int follow = !((int)lr_arg(&r, 3) & 0x100);
         xlate_path(t, e, &r, 1, follow);
       }
@@ -8446,7 +9771,7 @@ int lr_syscall_enter(lr_tracer_t *t, lr_tracee_t *e) {
 #ifdef __NR_stat
     case __NR_stat: /* x86_64 才有；busybox 的 stat 在 x86_64 上调 lstat(2) */
       stash_stat(t, e, &r, -1, 0, 1);
-      if (!xlate_proc_exe_path(t, e, &r, 0)) xlate_path(t, e, &r, 0, 1);
+      if (!xlate_proc_exe_path(t, e, &r, AT_FDCWD, 0, NULL)) xlate_path(t, e, &r, 0, 1);
       stash_stat_host(t, e, &r, 0, -1, 1);
       needs_exit = 1;
       break;
@@ -8557,7 +9882,7 @@ int lr_syscall_enter(lr_tracer_t *t, lr_tracee_t *e) {
     case __NR_mknodat:
       RO_CHECK(0, 1, 0)
       xlate_path(t, e, &r, 1, 0); /* 最后一段不跟：名字是个（悬空的）符号链接就该 EEXIST，见 open_follows 上面那段 */
-      if (own_stash_new(t, e, &r, 1)) needs_exit = 1;
+      if (own_stash_new_mode(t, e, &r, 1, (uint32_t)lr_arg(&r, 2), 1)) needs_exit = 1;
       break;
     case __NR_fchmodat: {
       RO_CHECK(0, 1, 1)
@@ -8593,10 +9918,29 @@ int lr_syscall_enter(lr_tracer_t *t, lr_tracee_t *e) {
         needs_exit = 1;
       }
       break;
+#ifdef __NR_fchown
+    case __NR_fchown:
+      if (t->cli->fake_root) { noop(e->pid, &r, lr_syscall_chown(t, e, &r), &pending); break; }
+      {
+        int ro = fd_ro(t, e, (int)lr_arg(&r, 0));
+        if (ro) noop(e->pid, &r, ro, &pending);
+      }
+      break;
+#endif
     case __NR_fchownat:
       /* 假 root 下 chown 族必须「不执行、返回成功」（aarch64 的 lchown/
          fchown 都走 fchownat）。 */
       if (t->cli->fake_root) { noop(e->pid, &r, lr_syscall_chown(t, e, &r), &pending); break; }
+      if ((int)lr_arg(&r, 4) & 0x1000 /* AT_EMPTY_PATH */) {
+        char *pp = lr_arg(&r, 1) ? lr_read_str(e->pid, lr_arg(&r, 1)) : NULL;
+        int empty = pp && !pp[0];
+        free(pp);
+        if (empty) {
+          int ro = fd_ro(t, e, (int)lr_arg(&r, 0));
+          if (ro) noop(e->pid, &r, ro, &pending);
+          break;
+        }
+      }
       RO_CHECK(0, 1, !((int)lr_arg(&r, 4) & 0x100))
       {
         int crc = cow_break_arg(t, e, &r, 0, 1);
@@ -8613,7 +9957,7 @@ int lr_syscall_enter(lr_tracer_t *t, lr_tracee_t *e) {
 #endif
       RO_CHECK(-1, 0, 0)
       xlate_path(t, e, &r, 0, 0); /* 同 mkdirat：最后一段不跟 */
-      if (own_stash_new(t, e, &r, 0)) needs_exit = 1;
+      if (own_stash_new_mode(t, e, &r, 0, (uint32_t)lr_arg(&r, 1), 1)) needs_exit = 1;
       break;
 
 #ifdef __NR_rmdir
@@ -8653,6 +9997,7 @@ int lr_syscall_enter(lr_tracer_t *t, lr_tracee_t *e) {
 #ifdef __NR_lchown
         nofollow = nr == __NR_lchown; /* lchown 改的是链接本身 */
 #endif
+        RO_CHECK(-1, 0, !nofollow)
         xlate_path(t, e, &r, 0, !nofollow);
       }
       break;
@@ -8746,7 +10091,20 @@ int lr_syscall_enter(lr_tracer_t *t, lr_tracee_t *e) {
       stash_stat(t, e, &r, 0, 1, 4);
       int flags = (int)lr_arg(&r, 2);
       int follow = !(flags & 0x100 /* AT_SYMLINK_NOFOLLOW */);
-      if (!(flags & AT_EMPTY_PATH) && (!follow || !xlate_proc_exe_path(t, e, &r, 1))) xlate_path(t, e, &r, 1, follow); /* 不跟的：链接本身 */
+      if ((t->cli->fake_root || lr_mnt_any_ro()) && (lr_arg(&r, 3) & (0x1000ul | 0x4000ul))) {
+        char *raw = lr_arg(&r, 1) ? lr_read_str(e->pid, lr_arg(&r, 1)) : NULL;
+        if (!raw || raw[0] == '\0') {
+          if (flags & AT_EMPTY_PATH) e->st_mnt_sess = session_of_fd(t, e, (int)lr_arg(&r, 0));
+        } else {
+          char *ga = guest_abs_at(t, e, (int)lr_arg(&r, 0), raw);
+          char *cg = ga ? lr_canon(view_of(t, e), t->io, ga, !follow) : NULL;
+          if (cg) e->st_mnt_sess = lr_fsroot_to_session(fs_of(t, e), cg);
+          free(cg);
+          free(ga);
+        }
+        free(raw);
+      }
+      if (!(flags & AT_EMPTY_PATH) && (!follow || !xlate_proc_exe_path(t, e, &r, (long)(int)lr_arg(&r, 0), 1, NULL))) xlate_path(t, e, &r, 1, follow); /* 不跟的：链接本身 */
       stash_stat_host(t, e, &r, 1, (int)lr_arg(&r, 0), follow);
       needs_exit = 1;
       break;
@@ -9025,30 +10383,66 @@ int lr_syscall_enter(lr_tracer_t *t, lr_tracee_t *e) {
       xlate_path(t, e, &r, 0, 1);
       xlate_path(t, e, &r, 1, 1);
       break;
-    /* 新的挂载 API（Linux 5.2 起）：假 root 下回 ENOSYS —— util-linux 的 mount 见 ENOSYS 就退回老的 mount(2)，
-       那条我们模拟。号各架构统一。open_tree 不带 OPEN_TREE_CLONE 是普通用户也能调的「按路径开一个 O_PATH」，照翻 */
+    /* New mount API (Linux 5.2+) and statmount(2)/listmount(2). */
     case 428: /* open_tree(dirfd, path, flags) */
-      if (t->cli->fake_root && (lr_arg(&r, 2) & 1 /* OPEN_TREE_CLONE */)) { noop(e->pid, &r, -ENOSYS, &pending); break; }
+      if (t->cli->fake_root && (lr_arg(&r, 2) & 1 /* OPEN_TREE_CLONE */)) {
+        int orc = do_open_tree_common(t, e, &r, 0);
+        if (orc <= 0) noop(e->pid, &r, orc, &pending);
+        break;
+      }
       xlate_path(t, e, &r, 1, !((int)lr_arg(&r, 2) & 0x100 /* AT_SYMLINK_NOFOLLOW */));
       break;
     case 429: /* move_mount(from_dirfd, from_path, to_dirfd, to_path, flags) */
-    case 430: /* fsopen */
-    case 431: /* fsconfig */
-    case 432: /* fsmount */
-    case 433: /* fspick(dirfd, path, flags) */
-    case 442: /* mount_setattr(dirfd, path, flags, attr, size) */
-    case 467: /* open_tree_attr(dirfd, path, flags, attr, size) */
-      if (t->cli->fake_root) { noop(e->pid, &r, -ENOSYS, &pending); break; }
-      /* 不是假 root（App 不这么起）：路径照翻、交给内核（2026-11-19；原来原样放行） */
-      if (nr == 429) {
+      if (t->cli->fake_root) { noop(e->pid, &r, do_move_mount(t, e, &r), &pending); break; }
+      {
         unsigned fl = (unsigned)lr_arg(&r, 4);
         xlate_path(t, e, &r, 1, (fl & 0x1 /* MOVE_MOUNT_F_SYMLINKS */) != 0);
         xlate_path(t, e, &r, 3, (fl & 0x10 /* MOVE_MOUNT_T_SYMLINKS */) != 0);
-      } else if (nr == 433) {
-        xlate_path(t, e, &r, 1, !((unsigned)lr_arg(&r, 2) & 0x2 /* FSPICK_SYMLINK_NOFOLLOW */));
-      } else if (nr == 442 || nr == 467) {
-        xlate_path(t, e, &r, 1, !((int)lr_arg(&r, 2) & 0x100 /* AT_SYMLINK_NOFOLLOW */));
       }
+      break;
+    case 430: /* fsopen(fsname, flags) */
+      if (t->cli->fake_root) {
+        int orc = do_fsopen(t, e, &r);
+        if (orc <= 0) noop(e->pid, &r, orc, &pending);
+        break;
+      }
+      break;
+    case 431: /* fsconfig(fd, cmd, key, value, aux) */
+      if (t->cli->fake_root) { noop(e->pid, &r, do_fsconfig(t, e, &r), &pending); break; }
+      break;
+    case 432: /* fsmount(fs_fd, flags, attr_flags) */
+      if (t->cli->fake_root) {
+        int orc = do_fsmount(t, e, &r);
+        if (orc <= 0) noop(e->pid, &r, orc, &pending);
+        break;
+      }
+      break;
+    case 433: /* fspick(dirfd, path, flags) */
+      if (t->cli->fake_root) {
+        int orc = do_fspick(t, e, &r);
+        if (orc <= 0) noop(e->pid, &r, orc, &pending);
+        break;
+      }
+      xlate_path(t, e, &r, 1, !((unsigned)lr_arg(&r, 2) & 0x2 /* FSPICK_SYMLINK_NOFOLLOW */));
+      break;
+    case 442: /* mount_setattr(dirfd, path, flags, attr, size) */
+      if (t->cli->fake_root) { noop(e->pid, &r, do_mount_setattr(t, e, &r), &pending); break; }
+      xlate_path(t, e, &r, 1, !((int)lr_arg(&r, 2) & 0x100 /* AT_SYMLINK_NOFOLLOW */));
+      break;
+    case 467: /* open_tree_attr(dirfd, path, flags, attr, size) */
+      if (t->cli->fake_root && (lr_arg(&r, 2) & 1 /* OPEN_TREE_CLONE */)) {
+        int orc = do_open_tree_common(t, e, &r, 1);
+        if (orc <= 0) noop(e->pid, &r, orc, &pending);
+        break;
+      }
+      if (t->cli->fake_root && lr_arg(&r, 3)) { noop(e->pid, &r, -EINVAL, &pending); break; }
+      xlate_path(t, e, &r, 1, !((int)lr_arg(&r, 2) & 0x100 /* AT_SYMLINK_NOFOLLOW */));
+      break;
+    case 457: /* statmount(req, buf, bufsize, flags) */
+      if (t->cli->fake_root || lr_mnt_any_ro()) { noop(e->pid, &r, do_statmount(t, e, &r), &pending); break; }
+      break;
+    case 458: /* listmount(req, mnt_ids, nr_mnt_ids, flags) */
+      if (t->cli->fake_root || lr_mnt_any_ro()) { noop(e->pid, &r, do_listmount(t, e, &r), &pending); break; }
       break;
     case __NR_getsockname:
     case __NR_getpeername:
@@ -9064,7 +10458,7 @@ int lr_syscall_enter(lr_tracer_t *t, lr_tracee_t *e) {
       break;
 
     case __NR_uname: /* -k：出口把内核版本号那一格换掉；-0：主机名、域名照它所在的 UTS 命名空间写 */
-      if (t->cli->kernel_release || t->cli->fake_root) {
+      if (t->cli->kernel_release || t->cli->fake_root || (t->ipcd && !e->uts)) {
         e->uname_buf = lr_arg(&r, 0);
         needs_exit = 1;
       }
@@ -9172,6 +10566,19 @@ int lr_syscall_enter(lr_tracer_t *t, lr_tracee_t *e) {
 
     case __NR_setns: {
       int urc = 0; /* 用户命名空间的替身 */
+      if (t->cli->fake_root) {
+        lr_tracee_t *ptgt = NULL;
+        int sfd = (int)lr_arg(&r, 0), stype = (int)lr_arg(&r, 1);
+        if (pidfd_target(t, e, sfd, &ptgt)) {
+          if (ptgt && stype && !((unsigned)stype & ~LR_CLONE_ALL_NS)) {
+            if ((stype & LR_CLONE_NEWPID) && ptgt->pidns && need_pidfilt(t, e) && start_prelude(t, e, &r, 1)) return 1;
+            if ((stype & LR_CLONE_NEWNET) && ptgt->netns && need_netfilt(t, e) && start_prelude(t, e, &r, 3)) return 1;
+          }
+          setns_pidfd(t, e, &r, ptgt, stype, &pending);
+          needs_exit = 1;
+          break;
+        }
+      }
       if (t->cli->fake_root && need_pidfilt(t, e)) { /* 进别的 pid 命名空间（孩子进）之前先装那一层的过滤器 */
         lr_nsobj_t *po = misc_by_fd(e, (int)lr_arg(&r, 0));
         if (po && po->type == LR_NS_PID && start_prelude(t, e, &r, 1)) return 1;
@@ -9261,11 +10668,6 @@ int lr_syscall_enter(lr_tracer_t *t, lr_tracee_t *e) {
             noop(e->pid, &r, fakeid_set(e, &r, nr, &h), &pending);
             break;
           }
-#ifdef __NR_fchown
-          case __NR_fchown:
-#endif
-            noop(e->pid, &r, lr_syscall_chown(t, e, &r), &pending);
-            break;
         }
       }
       break;
@@ -9516,6 +10918,7 @@ void lr_syscall_exit(lr_tracer_t *t, lr_tracee_t *e) {
     lr_pidns_exit(t, e, &r);
     lr_setregs(e->pid, &r);
   }
+  lr_gptrace_wait_exit(t, e, &r);
   unsigned long nr = lr_syscall(&r);
   long rc = lr_ret(&r);
   if (t->verbose >= 3) {
@@ -9547,6 +10950,22 @@ void lr_syscall_exit(lr_tracer_t *t, lr_tracee_t *e) {
       if (t->cli->fake_root && (rc == -EPERM || (rc == -EACCES && e->chmod_chr_ok))) {
         lr_set_ret(&r, 0);
         lr_setregs(e->pid, &r);
+      }
+      if (e->acl_chmod_host) {
+        if (rc == 0) {
+          unsigned char abuf[4 + LR_ACL_MAX_ENTRIES * 8];
+          ssize_t an = e->acl_chmod_follow
+                           ? getxattr(e->acl_chmod_host, LR_XATTR_MAPPED LR_ACL_XATTR_ACCESS, abuf, sizeof abuf)
+                           : lgetxattr(e->acl_chmod_host, LR_XATTR_MAPPED LR_ACL_XATTR_ACCESS, abuf, sizeof abuf);
+          if (an > 0 && lr_acl_chmod(abuf, (size_t)an, e->acl_chmod_mode) == 0) {
+            if (e->acl_chmod_follow)
+              (void)setxattr(e->acl_chmod_host, LR_XATTR_MAPPED LR_ACL_XATTR_ACCESS, abuf, (size_t)an, 0);
+            else
+              (void)lsetxattr(e->acl_chmod_host, LR_XATTR_MAPPED LR_ACL_XATTR_ACCESS, abuf, (size_t)an, 0);
+          }
+        }
+        free(e->acl_chmod_host);
+        e->acl_chmod_host = NULL;
       }
       e->chmod_chr_ok = 0;
       break;
@@ -9593,11 +11012,19 @@ void lr_syscall_exit(lr_tracer_t *t, lr_tracee_t *e) {
         strncpy(rel, t->cli->kernel_release, sizeof rel - 1);
         lr_write_mem(e->pid, e->uname_buf + 130, rel, sizeof rel);
       }
-      if (rc == 0 && t->cli->fake_root && e->uname_buf) { /* nodename 第二格（偏移 65）、domainname 第六格（偏移 325） */
-        lr_nsobj_t *u = misc_of(t, e, LR_NS_UTS);
-        if (u) {
-          lr_write_mem(e->pid, e->uname_buf + 65, u->nodename, sizeof u->nodename);
-          lr_write_mem(e->pid, e->uname_buf + 325, u->domainname, sizeof u->domainname);
+      if (rc == 0 && e->uname_buf) {
+        if (t->ipcd && !e->uts) {
+          char nn[LR_IPCD_UTS_LEN + 1], dn[LR_IPCD_UTS_LEN + 1];
+          if (lr_ipcd_uts_get(t->ipcd, nn, dn) == 0) {
+            lr_write_mem(e->pid, e->uname_buf + 65, nn, sizeof nn);
+            lr_write_mem(e->pid, e->uname_buf + 325, dn, sizeof dn);
+          }
+        } else if (t->cli->fake_root) { /* nodename 第二格（偏移 65）、domainname 第六格（偏移 325） */
+          lr_nsobj_t *u = misc_of(t, e, LR_NS_UTS);
+          if (u) {
+            lr_write_mem(e->pid, e->uname_buf + 65, u->nodename, sizeof u->nodename);
+            lr_write_mem(e->pid, e->uname_buf + 325, u->domainname, sizeof u->domainname);
+          }
         }
       }
       e->uname_buf = 0;

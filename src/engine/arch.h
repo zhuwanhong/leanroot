@@ -81,21 +81,69 @@ static inline void lr_syscall_rewind(lr_regs_t *r) { r->rip -= 2; }
 /* 把 PC 挪过刚停下来的那条 syscall：让被 seccomp 拦下的 syscall 不执行就返回。 */
 static inline void lr_syscall_advance(lr_regs_t *r) { r->rip += 2; }
 
+#elif defined(__riscv) && (__riscv_xlen == 64)
+#define LEANROOT_RISCV64 1
+
+/* Linux arch/riscv/include/uapi/asm/ptrace.h struct user_regs_struct (256 bytes). */
+typedef struct {
+  uint64_t pc;
+  uint64_t ra, sp, gp, tp;
+  uint64_t t0, t1, t2;
+  uint64_t s0, s1;
+  uint64_t a0, a1, a2, a3, a4, a5, a6, a7;
+  uint64_t s2, s3, s4, s5, s6, s7, s8, s9, s10, s11;
+  uint64_t t3, t4, t5, t6;
+} lr_regs_t;
+
+static inline unsigned long lr_syscall(const lr_regs_t *r) { return (unsigned long)r->a7; }
+static inline void lr_set_syscall(lr_regs_t *r, unsigned long n) { r->a7 = n; }
+static inline unsigned long lr_arg(const lr_regs_t *r, int i) {
+  switch (i) {
+    case 0: return (unsigned long)r->a0;
+    case 1: return (unsigned long)r->a1;
+    case 2: return (unsigned long)r->a2;
+    case 3: return (unsigned long)r->a3;
+    case 4: return (unsigned long)r->a4;
+    case 5: return (unsigned long)r->a5;
+    default: return 0;
+  }
+}
+static inline void lr_set_arg(lr_regs_t *r, int i, unsigned long v) {
+  switch (i) {
+    case 0: r->a0 = v; break;
+    case 1: r->a1 = v; break;
+    case 2: r->a2 = v; break;
+    case 3: r->a3 = v; break;
+    case 4: r->a4 = v; break;
+    case 5: r->a5 = v; break;
+  }
+}
+static inline void lr_set_ret(lr_regs_t *r, long v) { r->a0 = (uint64_t)v; }
+static inline long lr_ret(const lr_regs_t *r) { return (long)r->a0; }
+/* Return value shares a0 with argument 0. */
+#define LR_ARG_CLOBBERED_BY_RET 0
+static inline unsigned long lr_ip(const lr_regs_t *r) { return (unsigned long)r->pc; }
+static inline unsigned long lr_sp(const lr_regs_t *r) { return (unsigned long)r->sp; }
+/* Rewind pc across the 4-byte ecall instruction to re-execute a syscall. */
+static inline void lr_syscall_rewind(lr_regs_t *r) { r->pc -= 4; }
+/* Advance pc past the 4-byte ecall instruction to skip a syscall. */
+static inline void lr_syscall_advance(lr_regs_t *r) { r->pc += 4; }
+
 #else
-#error "leanroot 只支持 aarch64 和 x86_64"
+#error "leanroot supports aarch64, x86_64, and riscv64"
 #endif
 
 /*
  * tracee 的 struct stat 布局（musl 和 glibc 在这两个字段上跟内核 asm-generic
  * 布局一致，两个架构同值）：stat 出口造假时按这些偏移写。
  */
-#if defined(__aarch64__)
+#if defined(__aarch64__) || (defined(__riscv) && (__riscv_xlen == 64))
 #define LR_STAT_MODE_OFF 16
 #define LR_STAT_NLINK_OFF 20
 #define LR_STAT_NLINK_SIZE 4
 #define LR_STAT_UID_OFF 24
 #define LR_STAT_GID_OFF 28
-#define LR_KSTAT_SIZE 128 /* asm-generic 的 struct stat 一整个（l2s 链接整份换成真文件的那一份时写这么多） */
+#define LR_KSTAT_SIZE 128 /* asm-generic struct stat size */
 #elif defined(__x86_64__)
 #define LR_STAT_MODE_OFF 24
 #define LR_STAT_NLINK_OFF 16
@@ -109,7 +157,7 @@ static inline void lr_syscall_advance(lr_regs_t *r) { r->rip += 2; }
 #define LR_DT_LNK 10
 
 /* musl 不给 __NR_prctl / __NR_seccomp 宏：按内核 UAPI 手写。 */
-#if defined(__aarch64__)
+#if defined(__aarch64__) || (defined(__riscv) && (__riscv_xlen == 64))
 #define LR_NR_PRCTL 167
 #define LR_NR_SECCOMP 277
 #define LR_PR_SET_NO_NEW_PRIVS 38

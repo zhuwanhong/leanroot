@@ -14,14 +14,20 @@ const char lr_cli_usage[] =
     "  -i, --change-id <u:g>         emulate initial uid:gid identity\n"
     "  -l, --link2symlink            emulate hard links with symlinks (LEANROOT_L2S_DIR)\n"
     "  -r, --rootfs <dir>            guest root filesystem directory\n"
-    "  -b, --bind, -m, --mount <host[:guest][!]>\n"
-    "                                bind-mount host path into guest; '!' skips trailing deref\n"
+    "  -b, --bind, -m, --mount <host[:guest][:ro|rw][!]>\n"
+    "                                bind-mount host path into guest; ':ro' enforces read-only, '!' skips trailing deref\n"
+    "  -s, --system-binds            bind-mount standard host system directories (/dev, /proc, /sys)\n"
     "  -w, --pwd, --cwd <dir>        initial working directory inside guest\n"
-    "  -k, --kernel-release <str>    override uname(2) kernel release string\n"
+    "  -k, --kernel-release <str>    override uname(2) and /proc kernel release string\n"
+    "  -q, --qemu <cmd>              run foreign-architecture ELF binaries using user-mode emulator\n"
+    "  --ipc-socket <path>           connect to sidecar daemon for shared SysV IPC and initial UTS\n"
     "  -v, --verbose <n>             diagnostic verbosity (LEANROOT_VERBOSE)\n"
     "  --kill-on-exit                terminate remaining guest processes when root exits (default)\n"
     "  -V, --version                 print version and exit\n"
     "  -h, --help                    print this help and exit\n"
+    "\n"
+    "sidecar daemon mode (host-side, no guest):\n"
+    "  leanroot --ipc-daemon <socket> [--shm-dir <dir>]\n"
     "\n"
     "copy-on-write subcommands (host-side, no guest):\n"
     "  leanroot --cow-clone [--skip NAME]... SRC DST\n"
@@ -37,14 +43,36 @@ static void seterr(char *buf, size_t n, const char *msg, const char *arg) {
 static int parse_bind(const char *arg, lr_binding_t *b, char *errbuf, size_t errlen) {
   memset(b, 0, sizeof *b);
   const char *colon = strchr(arg, ':');
+  const char *opt = colon ? strchr(colon + 1, ':') : NULL;
   const char *h = arg;
   const char *g = colon ? colon + 1 : arg;
   size_t hl = colon ? (size_t)(colon - h) : strlen(h);
-  size_t gl = strlen(g);
-  if (gl > 0 && g[gl - 1] == '!') {
+  size_t gl = opt ? (size_t)(opt - g) : strlen(g);
+
+  if (opt) {
+    const char *os = opt + 1;
+    size_t ol = strlen(os);
+    if (ol > 0 && os[ol - 1] == '!') {
+      b->no_deref = 1;
+      ol--;
+    }
+    if (ol == 2 && memcmp(os, "ro", 2) == 0) {
+      b->readonly = 1;
+    } else if (ol == 2 && memcmp(os, "rw", 2) == 0) {
+      b->readonly = 0;
+    } else {
+      seterr(errbuf, errlen, "unrecognized bind option:", os);
+      return -1;
+    }
+    if (gl > 0 && g[gl - 1] == '!') {
+      b->no_deref = 1;
+      gl--;
+    }
+  } else if (gl > 0 && g[gl - 1] == '!') {
     b->no_deref = 1;
     gl--;
   }
+
   if (hl == 0) { h = g; hl = gl; }
   if (gl == 0) { g = h; gl = hl; }
   if (hl == 0) {
@@ -68,10 +96,24 @@ static int parse_bind(const char *arg, lr_binding_t *b, char *errbuf, size_t err
   return 0;
 }
 
+static int append_bind(lr_cli_t *c, const char *spec, char *errbuf, size_t errlen) {
+  lr_binding_t *nb = realloc(c->binds, (c->nbind + 1) * sizeof *nb);
+  if (!nb) {
+    seterr(errbuf, errlen, "out of memory", NULL);
+    return -1;
+  }
+  c->binds = nb;
+  if (parse_bind(spec, &c->binds[c->nbind], errbuf, errlen) != 0) return -1;
+  c->nbind++;
+  return 0;
+}
+
 static char long_opt(const char *a, const char **val) {
   static const struct { const char *name; char c; } map[] = {
-      {"rootfs", 'r'}, {"bind", 'b'}, {"mount", 'b'}, {"pwd", 'w'}, {"cwd", 'w'},
-      {"root-id", '0'}, {"change-id", 'i'}, {"kernel-release", 'k'}, {"link2symlink", 'l'},
+      {"rootfs", 'r'}, {"bind", 'b'}, {"mount", 'b'}, {"system-binds", 's'},
+      {"pwd", 'w'}, {"cwd", 'w'},
+      {"root-id", '0'}, {"change-id", 'i'}, {"kernel-release", 'k'}, {"qemu", 'q'},
+      {"ipc-socket", 'I'}, {"link2symlink", 'l'},
       {"verbose", 'v'}, {"version", 'V'}, {"about", 'V'}, {"help", 'h'}, {"usage", 'h'},
       {"kill-on-exit", 'K'},
   };
@@ -118,6 +160,12 @@ lr_cli_t *lr_cli_parse(int argc, char **argv, char *errbuf, size_t errlen) {
       case 'l':
         c->link2symlink = 1;
         continue;
+      case 's':
+        if (append_bind(c, "/dev", errbuf, errlen) != 0 ||
+            append_bind(c, "/proc", errbuf, errlen) != 0 ||
+            append_bind(c, "/sys", errbuf, errlen) != 0)
+          goto bad;
+        continue;
       case 'K':
         continue;
       case 'V':
@@ -126,7 +174,7 @@ lr_cli_t *lr_cli_parse(int argc, char **argv, char *errbuf, size_t errlen) {
       case 'h':
         if (errbuf) snprintf(errbuf, errlen, "%s", lr_cli_usage);
         goto bad;
-      case 'r': case 'b': case 'w': case 'i': case 'k': case 'v':
+      case 'r': case 'b': case 'w': case 'i': case 'k': case 'q': case 'I': case 'v':
         break;
       default:
         seterr(errbuf, errlen, "unrecognized option:", a);
@@ -141,11 +189,7 @@ lr_cli_t *lr_cli_parse(int argc, char **argv, char *errbuf, size_t errlen) {
       c->rootfs = strdup(v);
       if (!c->rootfs) { seterr(errbuf, errlen, "out of memory", NULL); goto bad; }
     } else if (o == 'b') {
-      lr_binding_t *nb = realloc(c->binds, (c->nbind + 1) * sizeof *nb);
-      if (!nb) { seterr(errbuf, errlen, "out of memory", NULL); goto bad; }
-      c->binds = nb;
-      if (parse_bind(v, &c->binds[c->nbind], errbuf, errlen) != 0) goto bad;
-      c->nbind++;
+      if (append_bind(c, v, errbuf, errlen) != 0) goto bad;
     } else if (o == 'w') {
       free(c->cwd);
       c->cwd = strdup(v);
@@ -158,6 +202,16 @@ lr_cli_t *lr_cli_parse(int argc, char **argv, char *errbuf, size_t errlen) {
       free(c->kernel_release);
       c->kernel_release = strdup(v);
       if (!c->kernel_release) { seterr(errbuf, errlen, "out of memory", NULL); goto bad; }
+    } else if (o == 'q') {
+      if (!v[0]) { seterr(errbuf, errlen, "-q wants a non-empty emulator command", NULL); goto bad; }
+      free(c->qemu);
+      c->qemu = strdup(v);
+      if (!c->qemu) { seterr(errbuf, errlen, "out of memory", NULL); goto bad; }
+    } else if (o == 'I') {
+      if (!v[0]) { seterr(errbuf, errlen, "--ipc-socket wants a non-empty socket path", NULL); goto bad; }
+      free(c->ipc_socket);
+      c->ipc_socket = strdup(v);
+      if (!c->ipc_socket) { seterr(errbuf, errlen, "out of memory", NULL); goto bad; }
     } else {
       c->verbose = atoi(v);
     }
@@ -190,6 +244,8 @@ void lr_cli_free(lr_cli_t *c) {
   free(c->rootfs);
   free(c->cwd);
   free(c->kernel_release);
+  free(c->qemu);
+  free(c->ipc_socket);
   if (c->cmd) for (size_t k = 0; c->cmd[k]; k++) free(c->cmd[k]);
   free(c->cmd);
   free(c);

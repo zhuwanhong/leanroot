@@ -169,21 +169,49 @@ int lr_kill_ok(const lr_creds_t *sender, const lr_creds_t *target);
 /* 装 seccomp 过滤器（内核 seccomp_prepare_filter）：没设 no_new_privs、在自己那一层又没有 CAP_SYS_ADMIN 的 EACCES */
 long lr_seccomp_may_filter(const lr_creds_t *c);
 
-/* ── 客体自己存不了的扩展属性：security.*、trusted.*（文件能力 security.capability 就在这里）──────────
- * 宿主上 App 没有权限设 security.*、trusted.*（Linux 上要能力；非 Linux 宿主上名字不受限、可语义得照 Linux）。客体设的这两种存在宿主那个文件的
- * LR_XATTR_MAPPED + 原名 底下；LR_XATTR_PRIV 开头的是我们自己的（属主、映射过去的），客体看不见、动不了。 */
+/* ── Extended attribute mapping (security.*, trusted.*, POSIX ACLs) ──────────
+ * Unprivileged hosts reject writes to security.*, trusted.*, and POSIX ACLs.
+ * Guest attributes under those names are stored under LR_XATTR_MAPPED + name;
+ * attributes prefixed with LR_XATTR_PRIV are internal and hidden from guests. */
 #define LR_XATTR_PRIV "user.leanroot."
 #define LR_XATTR_MAPPED "user.leanroot.x."
-/* 客体的名字 → 宿主上存的名字。回 0：原样（user.*、system.*）；1：映射了（security.*、trusted.*）；-1：我们自己的（客体碰不得）；
-   -2：不认得的名字空间（内核回 EOPNOTSUPP） */
+#define LR_ACL_XATTR_ACCESS "system.posix_acl_access"
+#define LR_ACL_XATTR_DEFAULT "system.posix_acl_default"
+#define LR_ACL_XATTR_VERSION 2u
+#define LR_ACL_UNDEFINED_ID 0xffffffffu
+#define LR_ACL_USER_OBJ 0x01u
+#define LR_ACL_USER 0x02u
+#define LR_ACL_GROUP_OBJ 0x04u
+#define LR_ACL_GROUP 0x08u
+#define LR_ACL_MASK 0x10u
+#define LR_ACL_OTHER 0x20u
+#define LR_ACL_MAX_ENTRIES 128u
+/* Map guest xattr name to host name. Returns 0 (pass-through), 1 (mapped),
+ * -1 (internal/forbidden), or -2 (unsupported namespace -> EOPNOTSUPP). */
 int lr_xattr_host_name(const char *guest, char *host, size_t n);
-/* 宿主上列出来的一个名字 → 客体看见的（NULL：不给看 —— 我们自己的；trusted.* 没有 CAP_SYS_ADMIN 的看不见） */
+/* Map host xattr name to guest-visible name (NULL hides the attribute). */
 const char *lr_xattr_guest_name(const lr_creds_t *c, const char *host);
-/* 设 / 删一个映射过去的（security.*、trusted.*）够不够格：security.capability 要对这个文件有 CAP_SETFCAP（文件的属主属组在这一层翻得出来）；
-   别的 security.* 要 CAP_SYS_ADMIN（文件系统那一层 —— 我们的都归最外面那一层）；trusted.* 要最外面那一层的 CAP_SYS_ADMIN。0 / -EPERM */
+/* Check write/remove permission for mapped xattrs (0 or -EPERM). */
 long lr_xattr_may_write(const lr_creds_t *c, const lr_owner_t *owner, const char *guest);
-/* 读 trusted.* 要最外面那一层的 CAP_SYS_ADMIN（不够：内核回 ENODATA，看起来就是没有）；别的都能读。1 能 */
+/* Check read permission for mapped xattrs (1 if readable, 0 if hidden). */
 int lr_xattr_may_read(const lr_creds_t *c, const char *guest);
+/* Validate and convert a guest POSIX ACL xattr to outer-namespace format.
+ * Sets *out_remove = 1 when a minimal access ACL or empty default ACL should
+ * be removed from xattr storage. Returns byte count written or -errno. */
+long lr_acl_to_disk(const lr_creds_t *c, const lr_owner_t *owner, int is_default,
+                    const void *in, size_t in_len, uint32_t cur_mode, uint32_t *new_mode,
+                    unsigned char *out, size_t out_cap, int *out_remove);
+/* Convert a stored outer-namespace POSIX ACL xattr into caller namespace IDs. */
+long lr_acl_from_disk(const lr_creds_t *c, const void *raw, size_t raw_len,
+                      unsigned char *out, size_t out_cap);
+/* Update ACL_USER_OBJ, ACL_MASK (or ACL_GROUP_OBJ), and ACL_OTHER for chmod(2). */
+long lr_acl_chmod(unsigned char *buf, size_t len, uint32_t mode);
+/* Compute inherited access ACL and file mode from a directory default ACL. */
+long lr_acl_inherit(const void *def_raw, size_t def_len, uint32_t create_mode, int is_dir,
+                    uint32_t *out_mode, unsigned char *out_acc, size_t out_cap, int *out_has_ext);
+/* Evaluate DAC permissions using an optional POSIX access ACL (acl(5)). */
+long lr_perm_acl(const lr_creds_t *c, const lr_owner_t *owner, uint32_t mode,
+                 const void *acl_raw, size_t acl_len, int mask);
 /* setxattr security.capability（内核 cap_convert_nscap）：头得是 v2（20 字节）或 v3（24 字节）—— 不然 -EINVAL；权限见上；
    在最外面那一层有 CAP_SETFCAP 的 v2 原样存，别的换成 v3、rootid = 设的那个那一层的 root（v3 自己带的 rootid 照它那一层翻）。回存的字节数 */
 long lr_fcaps_to_disk(const lr_creds_t *c, const lr_owner_t *owner, const void *v, size_t n, unsigned char out[24]);
@@ -345,13 +373,14 @@ typedef struct {
   uint8_t hw[6];       /* 硬件地址（lo 全 0；rtnetlink 的 IFLA_ADDRESS） */
   uint8_t partial;     /* 照宿主现问出来的（安卓最外面那一层）：rtnetlink 只报知道的那几样（不编 qdisc、队列数、GSO 那些） */
   uint8_t hwlen;       /* partial 的：硬件地址几个字节（0 = 没有 / 问不到：不报 IFLA_ADDRESS） */
-  /* 下面这几样有 */
-  uint8_t veth;        /* veth：RUNNING / LOWER_UP 照载波（两头都起着才有）；报 IFLA_LINK、IFLA_LINKINFO（kind veth） */
-  uint8_t ever;        /* veth：起来过（挂上了 qdisc：noqueue；没起来过 noop） */
-  int link;            /* veth：对面那一头的号 */
-  int link_nsid;       /* veth：对面在别的网络命名空间 —— 那个命名空间在这里的号（IFLA_LINK_NETNSID）；-1 = 同一个 */
-  uint64_t st[4];      /* 收包、发包、收字节、发字节（估的：只数握手和带地址发的数据报 —— 见 lr_netns_dest） */
+  uint8_t veth;        /* Interface kind: LR_IFK_NONE, LR_IFK_VETH, LR_IFK_DUMMY, or LR_IFK_BRIDGE. */
+  uint8_t ever;        /* Non-zero once the interface has been brought up (qdisc noqueue vs noop). */
+  int link;            /* veth peer ifindex (0 for non-veth devices). */
+  int link_nsid;       /* veth peer netnsid (-1 if in the same netns or non-veth). */
+  uint64_t st[4];      /* rx packets, tx packets, rx bytes, tx bytes. */
+  int master;          /* Master bridge ifindex (0 if unenslaved). */
 } lr_netif_t;
+enum { LR_IFK_NONE = 0, LR_IFK_VETH = 1, LR_IFK_DUMMY = 2, LR_IFK_BRIDGE = 3 };
 #define LR_NETIF_MAX 32 /* 别的网络命名空间里最多报几块 */
 int lr_netns_ifs(const lr_nsobj_t *ns, lr_netif_t *out, int cap); /* 回几块（lo 是第一块；后面照号从小到大） */
 /* struct ifreq（64 位的布局：名字 16 字节、联合体从 16 起，一共 40）上的读的那几条：0 / -errno；不认识的回 1 */
@@ -438,6 +467,19 @@ typedef struct {
   uint32_t prio;
 } lr_nroute_t;
 typedef struct {
+  int ifindex;
+  uint8_t addr[16];
+  uint8_t plen, scope, flags, proto;
+  uint32_t stamp;
+} lr_naddr6_t;
+typedef struct {
+  uint8_t table, type, proto, scope, dlen, flags;
+  uint8_t dst[16], prefsrc[16], gw[16];
+  int has_prefsrc, has_gw;
+  int oif;
+  uint32_t prio;
+} lr_nroute6_t;
+typedef struct {
   const lr_nsobj_t *ns; /* 发给这个命名空间里订阅了的 */
   int type;             /* RTM_NEWLINK 16 / DELLINK 17 / NEWADDR 20 / DELADDR 21 / NEWROUTE 24 / DELROUTE 25 */
   int group;            /* RTNLGRP_*：1 LINK、5 IPV4_IFADDR、7 IPV4_ROUTE、9 IPV6_IFADDR、11 IPV6_ROUTE */
@@ -447,21 +489,35 @@ typedef struct {
   lr_netif_t link;
   lr_naddr_t addr;
   lr_nroute_t rt;
+  uint8_t is_v6;        /* Non-zero when addr6 or rt6 carries the event payload. */
+  lr_naddr6_t addr6;
+  lr_nroute6_t rt6;
 } lr_nev_t;
 /* 地址 / 路由一份（dump 的次序：地址照网卡号、同一块照链表；路由 main 在 local 前、各自照目标从小到大）。回一共几条（可能比 cap 多） */
 size_t lr_netcfg_addrs(const lr_nsobj_t *ns, lr_naddr_t *out, size_t cap);
 size_t lr_netcfg_routes(const lr_nsobj_t *ns, lr_nroute_t *out, size_t cap);
 int lr_netcfg_table_exists(const lr_nsobj_t *ns, int table); /* 表建过没有（放过路由才有：strict dump 按表要的） */
+/* IPv6 address and route table queries for a child network namespace. */
+size_t lr_netcfg_addrs6(const lr_nsobj_t *ns, lr_naddr6_t *out, size_t cap);
+size_t lr_netcfg_routes6(const lr_nsobj_t *ns, lr_nroute6_t *out, size_t cap);
+int lr_netcfg_table6_exists(const lr_nsobj_t *ns, int table);
 /* 加 / 删地址（RTM_NEWADDR / DELADDR，权限调用方查过）。nlflags：NLM_F_EXCL / NLM_F_REPLACE。删：local 0 = 不看、label 空 = 不看、plen 照给的 */
 long lr_netcfg_addr_add(lr_nsobj_t *ns, const lr_naddr_t *a, int nlflags, uint32_t seq, uint32_t pid);
 long lr_netcfg_addr_del(lr_nsobj_t *ns, const lr_naddr_t *a, int has_local, int has_addr, uint32_t seq, uint32_t pid);
+long lr_netcfg_addr6_add(lr_nsobj_t *ns, const lr_naddr6_t *a, int nlflags, uint32_t seq, uint32_t pid);
+long lr_netcfg_addr6_del(lr_nsobj_t *ns, const lr_naddr6_t *a, uint32_t seq, uint32_t pid);
 /* 加 / 删路由（RTM_NEWROUTE / DELROUTE）。删：type / proto / scope / oif / gw / prio / prefsrc 是 0（scope 是 255）的不看 */
 long lr_netcfg_route_add(lr_nsobj_t *ns, const lr_nroute_t *r, int nlflags, uint32_t seq, uint32_t pid);
 long lr_netcfg_route_del(lr_nsobj_t *ns, const lr_nroute_t *r, uint32_t seq, uint32_t pid);
+long lr_netcfg_route6_add(lr_nsobj_t *ns, const lr_nroute6_t *r, int nlflags, uint32_t seq, uint32_t pid);
+long lr_netcfg_route6_del(lr_nsobj_t *ns, const lr_nroute6_t *r, uint32_t seq, uint32_t pid);
 /* 查路由（route get）：回 0 填 *out（type、table 照内核 route get 报 254、oif（本机的是 lo）、prefsrc 是挑出来的来源地址、gw）；-ENETUNREACH / -EHOSTUNREACH / -EACCES / -EINVAL */
 long lr_netcfg_lookup(const lr_nsobj_t *ns, uint32_t dst, lr_nroute_t *out);
+long lr_netcfg_lookup6(const lr_nsobj_t *ns, const uint8_t dst[16], lr_nroute6_t *out);
 /* 网卡。建一对 veth（name / peer 空 = veth%d；peer_ns 是 NULL = 跟 ns 同一个；成了回 ns 里那一头的号）、改（起落、改名、MTU、硬件地址、挪进 to）、删 */
 long lr_netcfg_veth_add(lr_nsobj_t *ns, const char *name, const char *peer, lr_nsobj_t *peer_ns, const uint8_t *hw, const uint8_t *peer_hw, int mtu, uint32_t seq, uint32_t pid);
+long lr_netcfg_dummy_add(lr_nsobj_t *ns, const char *name, const uint8_t *hw, int mtu, uint32_t seq, uint32_t pid);
+long lr_netcfg_bridge_add(lr_nsobj_t *ns, const char *name, const uint8_t *hw, int mtu, uint32_t seq, uint32_t pid);
 typedef struct {
   int up;               /* -1 不动；0 / 1 */
   const char *name;     /* NULL 不动 */
@@ -469,6 +525,8 @@ typedef struct {
   const uint8_t *hw;    /* NULL 不动（6 个字节） */
   lr_nsobj_t *to;       /* 挪进这个（NULL 不挪） */
   int move;             /* 要挪（to 是 NULL = 最外面那一个：挪不了 EPERM） */
+  int master;           /* Bridge ifindex when has_master is non-zero (0 detaches). */
+  int has_master;       /* Non-zero to apply master field. */
 } lr_nlinkset_t;
 long lr_netcfg_link_set(lr_nsobj_t *ns, int index, const lr_nlinkset_t *how, uint32_t seq, uint32_t pid);
 long lr_netcfg_link_del(lr_nsobj_t *ns, int index, uint32_t seq, uint32_t pid);
@@ -479,8 +537,10 @@ int lr_netcfg_events_pending(void);
 void lr_netcfg_set_v6(int v6); /* 宿主有没有 IPv6（lo 起落的时候发不发 ::1 的那两个事件；平台开头设一次） */
 /* 连出去 / 发数据报那一刻挑的来源地址记到那个 socket 上（fix：connect 的 —— 「任意」绑的从此就是这个地址；不然只当报给对面的来源）。src 0 不动 */
 void lr_netns_port_src(uintptr_t key, uint32_t src, int fix);
+void lr_netns_port_src6(uintptr_t key, int fam, const uint8_t src[16], int fix);
 /* 同 lr_netns_dest，再报这一趟挑的来源地址（*src，主机序；本机 127.x 的报 0） */
 long lr_netns_dest_src(const lr_nsobj_t *ns, int proto, uint8_t *sa, size_t len, uint16_t *gport, uint32_t *src);
+long lr_netns_dest_src6(const lr_nsobj_t *ns, int proto, uint8_t *sa, size_t len, uint16_t *gport, int *src_fam, uint8_t src[16]);
 
 /* #! 行（内核的 binfmt_script）：纯逻辑解析（leanroot 的 syscalls.c 直接调用），规矩见 creds.c 那段。
    buf：文件开头 LR_BINPRM_BUF 个字节（不够的补 0）。返回 1 = 是脚本（*interp malloc；*arg malloc 或 NULL）；0 = 不是 #! 开头；

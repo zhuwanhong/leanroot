@@ -71,6 +71,10 @@ int strncmp(const char *s1, const char *s2, size_t n) {
 
 /* ── 直接系统调用（内联汇编） ────────────────────────────────────── */
 
+#ifndef EM_RISCV
+#define EM_RISCV 243
+#endif
+
 static inline long sys_openat(int dirfd, const char *path, int flags, int mode) {
 #if defined(__aarch64__)
   register long x8 __asm__("x8") = __NR_openat;
@@ -88,6 +92,14 @@ static inline long sys_openat(int dirfd, const char *path, int flags, int mode) 
   register long r10 __asm__("r10") = mode;
   __asm__ volatile("syscall" : "+r"(rax) : "r"(rdi), "r"(rsi), "r"(rdx), "r"(r10) : "rcx", "r11", "memory");
   return rax;
+#elif defined(__riscv) && (__riscv_xlen == 64)
+  register long a7 __asm__("a7") = __NR_openat;
+  register long a0 __asm__("a0") = dirfd;
+  register long a1 __asm__("a1") = (long)path;
+  register long a2 __asm__("a2") = flags;
+  register long a3 __asm__("a3") = mode;
+  __asm__ volatile("ecall" : "+r"(a0) : "r"(a7), "r"(a1), "r"(a2), "r"(a3) : "memory");
+  return a0;
 #endif
 }
 
@@ -102,6 +114,11 @@ static inline long sys_close(int fd) {
   register long rdi __asm__("rdi") = fd;
   __asm__ volatile("syscall" : "+r"(rax) : "r"(rdi) : "rcx", "r11", "memory");
   return rax;
+#elif defined(__riscv) && (__riscv_xlen == 64)
+  register long a7 __asm__("a7") = __NR_close;
+  register long a0 __asm__("a0") = fd;
+  __asm__ volatile("ecall" : "+r"(a0) : "r"(a7) : "memory");
+  return a0;
 #endif
 }
 
@@ -122,6 +139,14 @@ static inline long sys_pread64(int fd, void *buf, size_t count, off_t offset) {
   register long r10 __asm__("r10") = offset;
   __asm__ volatile("syscall" : "+r"(rax) : "r"(rdi), "r"(rsi), "r"(rdx), "r"(r10) : "rcx", "r11", "memory");
   return rax;
+#elif defined(__riscv) && (__riscv_xlen == 64)
+  register long a7 __asm__("a7") = __NR_pread64;
+  register long a0 __asm__("a0") = fd;
+  register long a1 __asm__("a1") = (long)buf;
+  register long a2 __asm__("a2") = count;
+  register long a3 __asm__("a3") = offset;
+  __asm__ volatile("ecall" : "+r"(a0) : "r"(a7), "r"(a1), "r"(a2), "r"(a3) : "memory");
+  return a0;
 #endif
 }
 
@@ -146,6 +171,16 @@ static inline void *sys_mmap(void *addr, size_t length, int prot, int flags, int
   register long r9  __asm__("r9")  = offset;
   __asm__ volatile("syscall" : "+r"(rax) : "r"(rdi), "r"(rsi), "r"(rdx), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
   return (void *)rax;
+#elif defined(__riscv) && (__riscv_xlen == 64)
+  register long a7 __asm__("a7") = __NR_mmap;
+  register long a0 __asm__("a0") = (long)addr;
+  register long a1 __asm__("a1") = length;
+  register long a2 __asm__("a2") = prot;
+  register long a3 __asm__("a3") = flags;
+  register long a4 __asm__("a4") = fd;
+  register long a5 __asm__("a5") = offset;
+  __asm__ volatile("ecall" : "+r"(a0) : "r"(a7), "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5) : "memory");
+  return (void *)a0;
 #endif
 }
 
@@ -162,6 +197,12 @@ static inline long sys_munmap(void *addr, size_t length) {
   register long rsi __asm__("rsi") = length;
   __asm__ volatile("syscall" : "+r"(rax) : "r"(rdi), "r"(rsi) : "rcx", "r11", "memory");
   return rax;
+#elif defined(__riscv) && (__riscv_xlen == 64)
+  register long a7 __asm__("a7") = __NR_munmap;
+  register long a0 __asm__("a0") = (long)addr;
+  register long a1 __asm__("a1") = length;
+  __asm__ volatile("ecall" : "+r"(a0) : "r"(a7), "r"(a1) : "memory");
+  return a0;
 #endif
 }
 
@@ -180,6 +221,13 @@ static inline long sys_mprotect(void *addr, size_t length, int prot) {
   register long rdx __asm__("rdx") = prot;
   __asm__ volatile("syscall" : "+r"(rax) : "r"(rdi), "r"(rsi), "r"(rdx) : "rcx", "r11", "memory");
   return rax;
+#elif defined(__riscv) && (__riscv_xlen == 64)
+  register long a7 __asm__("a7") = __NR_mprotect;
+  register long a0 __asm__("a0") = (long)addr;
+  register long a1 __asm__("a1") = length;
+  register long a2 __asm__("a2") = prot;
+  __asm__ volatile("ecall" : "+r"(a0) : "r"(a7), "r"(a1), "r"(a2) : "memory");
+  return a0;
 #endif
 }
 
@@ -202,6 +250,15 @@ static inline long sys_prctl(int option, unsigned long arg2, unsigned long arg3,
   register long r8  __asm__("r8")  = arg5;
   __asm__ volatile("syscall" : "+r"(rax) : "r"(rdi), "r"(rsi), "r"(rdx), "r"(r10), "r"(r8) : "rcx", "r11", "memory");
   return rax;
+#elif defined(__riscv) && (__riscv_xlen == 64)
+  register long a7 __asm__("a7") = __NR_prctl;
+  register long a0 __asm__("a0") = option;
+  register long a1 __asm__("a1") = arg2;
+  register long a2 __asm__("a2") = arg3;
+  register long a3 __asm__("a3") = arg4;
+  register long a4 __asm__("a4") = arg5;
+  __asm__ volatile("ecall" : "+r"(a0) : "r"(a7), "r"(a1), "r"(a2), "r"(a3), "r"(a4) : "memory");
+  return a0;
 #endif
 }
 
@@ -214,6 +271,10 @@ static inline void sys_exit_group(int status) {
   register long rax __asm__("rax") = __NR_exit_group;
   register long rdi __asm__("rdi") = status;
   __asm__ volatile("syscall" : : "r"(rax), "r"(rdi));
+#elif defined(__riscv) && (__riscv_xlen == 64)
+  register long a7 __asm__("a7") = __NR_exit_group;
+  register long a0 __asm__("a0") = status;
+  __asm__ volatile("ecall" : : "r"(a7), "r"(a0));
 #endif
   __builtin_unreachable();
 }
@@ -233,6 +294,13 @@ static inline long sys_write(int fd, const void *buf, size_t count) {
   register long rdx __asm__("rdx") = count;
   __asm__ volatile("syscall" : "+r"(rax) : "r"(rdi), "r"(rsi), "r"(rdx) : "rcx", "r11", "memory");
   return rax;
+#elif defined(__riscv) && (__riscv_xlen == 64)
+  register long a7 __asm__("a7") = __NR_write;
+  register long a0 __asm__("a0") = fd;
+  register long a1 __asm__("a1") = (long)buf;
+  register long a2 __asm__("a2") = count;
+  __asm__ volatile("ecall" : "+r"(a0) : "r"(a7), "r"(a1), "r"(a2) : "memory");
+  return a0;
 #endif
 }
 
@@ -256,6 +324,8 @@ static int read_elf(int fd, Elf64_Ehdr *eh, Elf64_Phdr *phs, size_t max_ph) {
   if (eh->e_machine != EM_AARCH64) return -1;
 #elif defined(__x86_64__)
   if (eh->e_machine != EM_X86_64) return -1;
+#elif defined(__riscv) && (__riscv_xlen == 64)
+  if (eh->e_machine != EM_RISCV) return -1;
 #else
   return -1;
 #endif
@@ -621,6 +691,13 @@ void loader_main(void *stack_ptr) {
   register long rdx __asm__("rdx") = 1;
   __asm__ volatile("syscall" : "+r"(rax) : "r"(rdi), "r"(rsi), "r"(rdx) : "rcx", "r11", "memory");
   if (rax != 16) {
+#elif defined(__riscv) && (__riscv_xlen == 64)
+  register long a7 __asm__("a7") = __NR_getrandom;
+  register long a0 __asm__("a0") = (long)rnd;
+  register long a1 __asm__("a1") = 16;
+  register long a2 __asm__("a2") = 1;
+  __asm__ volatile("ecall" : "+r"(a0) : "r"(a7), "r"(a1), "r"(a2) : "memory");
+  if (a0 != 16) {
 #endif
 #endif
     for (int i = 0; i < 16; i++) rnd[i] = (uint8_t)(i * 37 + 11);
@@ -633,6 +710,8 @@ void loader_main(void *stack_ptr) {
   sp = push(sp, "\0", 1);
 #if defined(__aarch64__)
   const char *platform = "aarch64";
+#elif defined(__riscv) && (__riscv_xlen == 64)
+  const char *platform = "riscv64";
 #else
   const char *platform = "x86_64";
 #endif
@@ -707,12 +786,15 @@ void loader_main(void *stack_ptr) {
     comm[k] = 0;
     if (k) sys_prctl(15 /* PR_SET_NAME */, (unsigned long)comm, 0, 0, 0);
   }
-  sys_prctl(0x6c726f74 /* LEANROOT_ENTER */, (unsigned long)scratch, SCRATCH_SIZE, 0, 0);
+  sys_prctl(0x6c726f74 /* LEANROOT_ENTER */, (unsigned long)scratch, SCRATCH_SIZE,
+            (unsigned long)sp, (unsigned long)entry);
 
 #if defined(__aarch64__)
   __asm__ volatile("mov x0, #0\n\tmov sp, %0\n\tbr %1" ::"r"(sp), "r"(entry) : "memory");
 #elif defined(__x86_64__)
   __asm__ volatile("xor %%edx, %%edx\n\tmov %0, %%rsp\n\tjmp *%1" ::"r"(sp), "r"(entry) : "memory");
+#elif defined(__riscv) && (__riscv_xlen == 64)
+  __asm__ volatile("mv a0, zero\n\tmv sp, %0\n\tjr %1" ::"r"(sp), "r"(entry) : "memory");
 #endif
   __builtin_unreachable();
 }
@@ -736,5 +818,13 @@ __asm__(
     "    and $-16, %rsp\n"
     "    call loader_main\n"
     "    hlt\n"
+);
+#elif defined(__riscv) && (__riscv_xlen == 64)
+__asm__(
+    ".text\n"
+    ".global _start\n"
+    "_start:\n"
+    "    mv a0, sp\n"
+    "    tail loader_main\n"
 );
 #endif

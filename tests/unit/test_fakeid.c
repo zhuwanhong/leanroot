@@ -555,6 +555,239 @@ int main(void) {
     lr_bpf_put(a);
   }
 
+  /* POSIX ACL mapping, validation, userns translation, chmod, inheritance, and DAC checks */
+  {
+    char hname[128];
+    lr_creds_t root, u1000, u2000;
+    lr_creds_init(&root);
+    lr_creds_init(&u1000);
+    lr_creds_init(&u2000);
+    ok(lr_creds_setid(&u1000, LR_ID_GID, LR_SET, 1000, LR_ID_UNCHANGED, LR_ID_UNCHANGED) == 0 &&
+           lr_creds_setid(&u1000, LR_ID_UID, LR_SET, 1000, LR_ID_UNCHANGED, LR_ID_UNCHANGED) == 0,
+       "u1000 drops gid then uid");
+    ok(lr_creds_setid(&u2000, LR_ID_GID, LR_SET, 2000, LR_ID_UNCHANGED, LR_ID_UNCHANGED) == 0 &&
+           lr_creds_setid(&u2000, LR_ID_UID, LR_SET, 2000, LR_ID_UNCHANGED, LR_ID_UNCHANGED) == 0,
+       "u2000 drops gid then uid");
+    ok(lr_xattr_host_name(LR_ACL_XATTR_ACCESS, hname, sizeof hname) == 1 &&
+           !strcmp(hname, LR_XATTR_MAPPED LR_ACL_XATTR_ACCESS),
+       "lr_xattr_host_name maps system.posix_acl_access");
+    ok(lr_xattr_host_name(LR_ACL_XATTR_DEFAULT, hname, sizeof hname) == 1 &&
+           !strcmp(hname, LR_XATTR_MAPPED LR_ACL_XATTR_DEFAULT),
+       "lr_xattr_host_name maps system.posix_acl_default");
+    ok(lr_xattr_guest_name(&root, LR_ACL_XATTR_ACCESS) == NULL &&
+           lr_xattr_guest_name(&root, LR_ACL_XATTR_DEFAULT) == NULL,
+       "raw host POSIX ACL xattrs are hidden from guests");
+    ok(!strcmp(lr_xattr_guest_name(&root, LR_XATTR_MAPPED LR_ACL_XATTR_ACCESS), LR_ACL_XATTR_ACCESS),
+       "mapped POSIX ACL xattr translates back to guest name");
+    const lr_owner_t own1000 = {1000, 1000};
+    ok(lr_xattr_may_write(&root, &own1000, LR_ACL_XATTR_ACCESS) == 0 &&
+           lr_xattr_may_write(&u1000, &own1000, LR_ACL_XATTR_ACCESS) == 0 &&
+           lr_xattr_may_write(&u2000, &own1000, LR_ACL_XATTR_ACCESS) == -EPERM,
+       "lr_xattr_may_write allows owner/CAP_FOWNER and denies others");
+
+    /* Helper to build posix_acl_xattr buffers inline */
+    struct { uint32_t ver; struct { uint16_t t, p; uint32_t id; } e[8]; } acl, out;
+    memset(&acl, 0, sizeof acl);
+    acl.ver = 2;
+    acl.e[0].t = LR_ACL_USER_OBJ;  acl.e[0].p = 6; acl.e[0].id = LR_ACL_UNDEFINED_ID;
+    acl.e[1].t = LR_ACL_USER;      acl.e[1].p = 4; acl.e[1].id = 1000;
+    acl.e[2].t = LR_ACL_GROUP_OBJ; acl.e[2].p = 0; acl.e[2].id = LR_ACL_UNDEFINED_ID;
+    acl.e[3].t = LR_ACL_GROUP;     acl.e[3].p = 6; acl.e[3].id = 3000;
+    acl.e[4].t = LR_ACL_MASK;      acl.e[4].p = 4; acl.e[4].id = LR_ACL_UNDEFINED_ID;
+    acl.e[5].t = LR_ACL_OTHER;     acl.e[5].p = 0; acl.e[5].id = LR_ACL_UNDEFINED_ID;
+    uint32_t nm = 0;
+    int rm = 0;
+    long len = lr_acl_to_disk(&root, NULL, 0, &acl, 4 + 6 * 8, 0100600, &nm, (unsigned char *)&out, sizeof out, &rm);
+    ok(len == 4 + 6 * 8 && !rm && nm == 0100640, "extended access ACL updates mode group bits to mask");
+
+    /* Permission evaluation: owner, named user, masked group union, no fallthrough, other, CAP_DAC_OVERRIDE */
+    ok(lr_perm_acl(&root, NULL, nm, &out, (size_t)len, LR_MAY_READ | LR_MAY_WRITE) == 0, "ACL owner grants rw");
+    ok(lr_perm_acl(&u1000, NULL, nm, &out, (size_t)len, LR_MAY_READ) == 0 &&
+           lr_perm_acl(&u1000, NULL, nm, &out, (size_t)len, LR_MAY_WRITE) == -EACCES,
+       "ACL named user grants r and denies w");
+    ok(lr_perm_acl(&u2000, NULL, nm, &out, (size_t)len, LR_MAY_READ) == -EACCES, "ACL other denies r");
+    lr_creds_t u3000;
+    lr_creds_init(&u3000);
+    ok(lr_creds_setid(&u3000, LR_ID_GID, LR_SET, 3000, LR_ID_UNCHANGED, LR_ID_UNCHANGED) == 0 &&
+           lr_creds_setid(&u3000, LR_ID_UID, LR_SET, 3000, LR_ID_UNCHANGED, LR_ID_UNCHANGED) == 0,
+       "u3000 drops gid then uid");
+    ok(lr_perm_acl(&u3000, NULL, nm, &out, (size_t)len, LR_MAY_READ) == 0 &&
+           lr_perm_acl(&u3000, NULL, nm, &out, (size_t)len, LR_MAY_WRITE) == -EACCES,
+       "ACL mask clamps named group rw down to r");
+
+    /* Group match with insufficient perm must not fall through to permissive OTHER */
+    acl.e[4].p = 0; /* mask = --- */
+    acl.e[5].p = 4; /* other = r-- */
+    len = lr_acl_to_disk(&root, NULL, 0, &acl, 4 + 6 * 8, 0100600, &nm, (unsigned char *)&out, sizeof out, &rm);
+    ok(len > 0 && lr_perm_acl(&u3000, NULL, nm, &out, (size_t)len, LR_MAY_READ) == -EACCES &&
+           lr_perm_acl(&u2000, NULL, nm, &out, (size_t)len, LR_MAY_READ) == 0,
+       "ACL matching group does not fall through to OTHER");
+
+    /* lr_acl_chmod clamps MASK */
+    acl.e[4].p = 6;
+    len = lr_acl_to_disk(&root, NULL, 0, &acl, 4 + 6 * 8, 0100660, &nm, (unsigned char *)&out, sizeof out, &rm);
+    ok(lr_acl_chmod((unsigned char *)&out, (size_t)len, 0600) == 0 &&
+           lr_perm_acl(&u1000, NULL, 0100600, &out, (size_t)len, LR_MAY_READ) == -EACCES,
+       "lr_acl_chmod clamps MASK to 0");
+
+    /* Minimal access ACL removes xattr and updates mode */
+    struct { uint32_t ver; struct { uint16_t t, p; uint32_t id; } e[3]; } minacl;
+    minacl.ver = 2;
+    minacl.e[0].t = LR_ACL_USER_OBJ;  minacl.e[0].p = 6; minacl.e[0].id = LR_ACL_UNDEFINED_ID;
+    minacl.e[1].t = LR_ACL_GROUP_OBJ; minacl.e[1].p = 4; minacl.e[1].id = LR_ACL_UNDEFINED_ID;
+    minacl.e[2].t = LR_ACL_OTHER;     minacl.e[2].p = 0; minacl.e[2].id = LR_ACL_UNDEFINED_ID;
+    ok(lr_acl_to_disk(&root, NULL, 0, &minacl, sizeof minacl, 0100600, &nm, (unsigned char *)&out, sizeof out, &rm) == 0 &&
+           rm == 1 && nm == 0100640,
+       "minimal access ACL sets remove=1 and updates mode");
+
+    /* Empty default ACL (header only) removes xattr; empty access ACL fails EINVAL */
+    uint32_t ver2 = 2, ver1 = 1;
+    ok(lr_acl_to_disk(&root, NULL, 1, &ver2, 4, 0040755, &nm, (unsigned char *)&out, sizeof out, &rm) == 0 && rm == 1,
+       "empty default ACL removes xattr");
+    ok(lr_acl_to_disk(&root, NULL, 0, &ver2, 4, 0100644, &nm, (unsigned char *)&out, sizeof out, &rm) == -EINVAL,
+       "empty access ACL fails EINVAL");
+    ok(lr_acl_to_disk(&root, NULL, 0, &ver1, 4, 0100644, &nm, (unsigned char *)&out, sizeof out, &rm) == -EOPNOTSUPP,
+       "unsupported ACL version fails EOPNOTSUPP");
+
+    /* Inheritance intersects USER_OBJ / MASK / OTHER with create mode */
+    acl.e[0].p = 7; acl.e[1].p = 5; acl.e[2].p = 5; acl.e[4].p = 7; acl.e[5].p = 0;
+    uint32_t inh_mode = 0;
+    int has_ext = 0;
+    long ilen = lr_acl_inherit(&acl, 4 + 6 * 8, 0666, 0, &inh_mode, (unsigned char *)&out, sizeof out, &has_ext);
+    ok(ilen == 4 + 6 * 8 && has_ext == 1 && inh_mode == 0660 && out.e[4].p == 6,
+       "lr_acl_inherit intersects create mode with default ACL");
+
+    /* User namespace ID translation round-trip */
+    lr_creds_t ns_root;
+    lr_creds_init(&ns_root);
+    ok(lr_creds_unshare_user(&ns_root, 0) == 0, "ACL userns unshare");
+    ok(lr_creds_write_map(ns_root.ns, LR_UNS_UID, &root, &root, "0 10000 100\n", 12, 0) == 12 &&
+           lr_creds_write_map(ns_root.ns, LR_UNS_GID, &root, &root, "0 20000 100\n", 12, 0) == 12,
+       "ACL userns uid/gid maps");
+    struct { uint32_t ver; struct { uint16_t t, p; uint32_t id; } e[6]; } nsacl, nsdisk, nsback;
+    nsacl.ver = 2;
+    nsacl.e[0].t = LR_ACL_USER_OBJ;  nsacl.e[0].p = 7; nsacl.e[0].id = LR_ACL_UNDEFINED_ID;
+    nsacl.e[1].t = LR_ACL_USER;      nsacl.e[1].p = 5; nsacl.e[1].id = 5;
+    nsacl.e[2].t = LR_ACL_GROUP_OBJ; nsacl.e[2].p = 0; nsacl.e[2].id = LR_ACL_UNDEFINED_ID;
+    nsacl.e[3].t = LR_ACL_GROUP;     nsacl.e[3].p = 4; nsacl.e[3].id = 7;
+    nsacl.e[4].t = LR_ACL_MASK;      nsacl.e[4].p = 5; nsacl.e[4].id = LR_ACL_UNDEFINED_ID;
+    nsacl.e[5].t = LR_ACL_OTHER;     nsacl.e[5].p = 0; nsacl.e[5].id = LR_ACL_UNDEFINED_ID;
+    const lr_owner_t nsown = {10000, 20000};
+    long dlen = lr_acl_to_disk(&ns_root, &nsown, 0, &nsacl, sizeof nsacl, 0100700, &nm, (unsigned char *)&nsdisk, sizeof nsdisk, &rm);
+    ok(dlen == (long)sizeof nsacl && nsdisk.e[1].id == 10005 && nsdisk.e[3].id == 20007,
+       "lr_acl_to_disk translates userns IDs to outer namespace");
+    long blen = lr_acl_from_disk(&ns_root, &nsdisk, (size_t)dlen, (unsigned char *)&nsback, sizeof nsback);
+    ok(blen == dlen && nsback.e[1].id == 5 && nsback.e[3].id == 7,
+       "lr_acl_from_disk translates outer IDs back to caller namespace");
+
+    lr_creds_free(&ns_root);
+    lr_creds_free(&u3000);
+    lr_creds_free(&u2000);
+    lr_creds_free(&u1000);
+    lr_creds_free(&root);
+  }
+
+  /* IPv6 dummy and 3-namespace bridge data-plane routing */
+  {
+    lr_nsobj_t *ns1 = lr_nsobj_new(LR_NS_NET, NULL, NULL);
+    lr_nsobj_t *nsbr = lr_nsobj_new(LR_NS_NET, NULL, NULL);
+    lr_nsobj_t *ns2 = lr_nsobj_new(LR_NS_NET, NULL, NULL);
+    ok(ns1 && nsbr && ns2, "create three netns objects");
+    lr_netns_set_up(ns1, 1);
+    lr_netns_set_up(nsbr, 1);
+    lr_netns_set_up(ns2, 1);
+    long d0 = lr_netcfg_dummy_add(ns1, "dummy0", NULL, 1500, 0, 0);
+    long br = lr_netcfg_bridge_add(nsbr, "br0", NULL, 1500, 0, 0);
+    long v1 = lr_netcfg_veth_add(ns1, "veth1", "p1", nsbr, NULL, NULL, 1500, 0, 0);
+    long v2 = lr_netcfg_veth_add(ns2, "veth2", "p2", nsbr, NULL, NULL, 1500, 0, 0);
+    ok(d0 > 1 && br > 1 && v1 > 1 && v2 > 1, "create dummy, bridge, and veth pairs");
+    int p1 = lr_netcfg_index_of(nsbr, "p1");
+    int p2 = lr_netcfg_index_of(nsbr, "p2");
+    lr_nlinkset_t up_how = {1, NULL, 0, NULL, NULL, 0, 0, 0};
+    lr_nlinkset_t ens_how = {1, NULL, 0, NULL, NULL, 0, (int)br, 1};
+    ok(lr_netcfg_link_set(ns1, (int)d0, &up_how, 0, 0) == 0 &&
+           lr_netcfg_link_set(nsbr, (int)br, &up_how, 0, 0) == 0 &&
+           lr_netcfg_link_set(ns1, (int)v1, &up_how, 0, 0) == 0 &&
+           lr_netcfg_link_set(ns2, (int)v2, &up_how, 0, 0) == 0 &&
+           lr_netcfg_link_set(nsbr, p1, &ens_how, 0, 0) == 0 &&
+           lr_netcfg_link_set(nsbr, p2, &ens_how, 0, 0) == 0,
+       "bring up devices and enslave veth ports to br0");
+
+    /* Verify bridge carrier is up */
+    lr_netif_t ifs[8];
+    int nif = lr_netns_ifs(nsbr, ifs, 8);
+    int br_run = 0;
+    for (int i = 0; i < nif; i++)
+      if (ifs[i].index == (int)br) br_run = (ifs[i].flags & 0x40) != 0;
+    ok(br_run, "br0 reports carrier/IFF_RUNNING when enslaved veth pair is up");
+
+    /* Configure fd00:2::1/64 on veth1, fd00:2::2/64 on veth2, fd00:9::1/64 on dummy0 */
+    const uint8_t a1[16] = {0xfd, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    const uint8_t a2[16] = {0xfd, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2};
+    const uint8_t ad[16] = {0xfd, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    const uint8_t ab[16] = {0xfd, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2};
+    lr_naddr6_t x;
+    memset(&x, 0, sizeof x);
+    x.plen = 64; x.ifindex = (int)v1; memcpy(x.addr, a1, 16);
+    ok(lr_netcfg_addr6_add(ns1, &x, 0x600, 0, 0) == 0, "add fd00:2::1/64 to veth1");
+    x.ifindex = (int)v2; memcpy(x.addr, a2, 16);
+    ok(lr_netcfg_addr6_add(ns2, &x, 0x600, 0, 0) == 0, "add fd00:2::2/64 to veth2");
+    x.ifindex = (int)d0; memcpy(x.addr, ad, 16);
+    ok(lr_netcfg_addr6_add(ns1, &x, 0x600, 0, 0) == 0, "add fd00:9::1/64 to dummy0");
+
+    /* Local bind to dummy0 IPv6 succeeds; sending to non-local dummy0 subnet is blackholed */
+    uint8_t sa[28], gsa[28];
+    memset(sa, 0, sizeof sa);
+    sa[0] = 10; sa[2] = 0x1f; sa[3] = 0x90; /* AF_INET6, port 8080 */
+    memcpy(sa + 8, ad, 16);
+    uint16_t gp = 0, share = 0; int any = 0;
+    ok(lr_netns_bind_prep_r(ns1, LR_NP_TCP, sa, 28, 1, 0, 0, &gp, &any, &share) == 0,
+       "bind to dummy0 local IPv6 address succeeds");
+    memset(sa, 0, sizeof sa);
+    sa[0] = 10; sa[2] = 0x1f; sa[3] = 0x90;
+    memcpy(sa + 8, ab, 16);
+    int sfam = 0; uint8_t ssrc[16];
+    ok(lr_netns_dest_src6(ns1, LR_NP_UDP, sa, 28, &gp, &sfam, ssrc) == LR_ND_SILENT,
+       "UDP to non-local prefix on dummy0 is silently dropped");
+
+    /* Bind server in ns2 on [::]:9090, route from ns1 to fd00:2::2:9090 across br0 */
+    memset(gsa, 0, sizeof gsa);
+    gsa[0] = 10; gsa[2] = 0x23; gsa[3] = 0x82; /* port 9090 */
+    lr_netns_port_add_at(ns2, LR_NP_TCP, 9090, 40001, 0x1002, gsa, 28, 1, 0, 0);
+    lr_netns_port_listen(0x1002);
+    memset(sa, 0, sizeof sa);
+    sa[0] = 10; sa[2] = 0x23; sa[3] = 0x82;
+    memcpy(sa + 8, a2, 16);
+    ok(lr_netns_dest_src6(ns1, LR_NP_TCP, sa, 28, &gp, &sfam, ssrc) == 0 &&
+           lr_netns_sa_port(sa) == 40001 && sfam == 6 && !memcmp(ssrc, a1, 16),
+       "TCP IPv6 routed from ns1 through br0 to ns2 picks fd00:2::1 source");
+
+    /* Client wildcard bind reports routed fd00:2::1 back in ns2 via lr_netns_sa_back */
+    memset(gsa, 0, sizeof gsa);
+    gsa[0] = 10; gsa[2] = 0xaf; gsa[3] = 0xc9; /* port 45001 = 0xafc9 */
+    lr_netns_port_add_at(ns1, LR_NP_TCP, 45001, 45001, 0x1001, gsa, 28, 1, 0, 0);
+    lr_netns_port_src6(0x1001, sfam, ssrc, 0);
+    memset(sa, 0, sizeof sa);
+    sa[0] = 10; sa[2] = 0xaf; sa[3] = 0xc9; sa[23] = 1; /* ::1:45001 */
+    lr_netns_sa_back(ns2, LR_NP_TCP, sa, 28);
+    ok(!memcmp(sa + 8, a1, 16) && lr_netns_sa_port(sa) == 45001,
+       "lr_netns_sa_back reports fd00:2::1 for bridged IPv6 peer");
+
+    /* Detaching/deleting bridge clears master on remaining ports */
+    ok(lr_netcfg_link_del(nsbr, (int)br, 0, 0) == 0, "delete br0");
+    nif = lr_netns_ifs(nsbr, ifs, 8);
+    int p1_master = -1;
+    for (int i = 0; i < nif; i++)
+      if (ifs[i].index == p1) p1_master = ifs[i].master;
+    ok(p1_master == 0, "deleting br0 clears master on p1");
+
+    lr_netns_port_gone(0x1001);
+    lr_netns_port_gone(0x1002);
+    lr_nsobj_unref(ns1);
+    lr_nsobj_unref(nsbr);
+    lr_nsobj_unref(ns2);
+  }
+
   if (fails) printf("\n%d 项失败\n", fails);
   return fails ? 1 : 0;
 }

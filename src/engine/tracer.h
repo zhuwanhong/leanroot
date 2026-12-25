@@ -37,6 +37,7 @@ typedef struct {
   lr_msg_tab_t msg;      /* System V 消息队列（msgtab.c，同上） */
   /* 上面那三张是最初那个 IPC 命名空间的；后来建的（unshare / clone 的 CLONE_NEWIPC）挂在 lr_nsobj_t.priv（lr_ipcns_t）上 */
   struct lr_nsobj *uts0; /* 最初那个 UTS 命名空间（主机名照宿主的 uname；假 root sethostname 改的是它）：第一次用到时建 */
+  struct lr_ipcd_client *ipcd; /* Optional sidecar daemon client for cross-session SysV IPC and initial UTS. */
   int exit_code;
   int seized;        /* PTRACE_SEIZE succeeded (EVENT_STOP / PTRACE_LISTEN available) */
   int seccomp_on;    /* seccomp filter installed (EVENT_SECCOMP mode) */
@@ -48,6 +49,11 @@ typedef struct {
   size_t nconf;
   char *default_guest_interp;
   char *default_host_interp;
+  char *qemu_host;
+  char **qemu_argv;
+  size_t qemu_argc;
+  int qemu_is_qemu;
+  char *qemu_interp;
 
   /* 停止信号（0002）的探测状态机：定时器 LISTEN 一轮的所有结果收齐后
      再统一放行（sa3 的教训：逐条放会放半个组）。 */
@@ -94,6 +100,7 @@ typedef struct {
   char **argv;  /* 换掉原 argv[0] 的那几样，NULL 结尾：[最里面的解释器, (它的参数), 上一层的路径, …, (最外层的参数), gpath]；
                    不是脚本是 NULL。原 argv[1..] 接在它后面 */
   size_t argc;
+  int foreign_elf; /* Non-zero when target ELF requires configured user-mode emulator. */
 } lr_binfmt_t;
 long lr_exec_binfmt(lr_tracer_t *t, lr_tracee_t *e, const char *host, const char *gpath, lr_binfmt_t *out);
 void lr_binfmt_free(lr_binfmt_t *b);

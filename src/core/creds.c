@@ -330,9 +330,13 @@ long lr_owner_chmod(const lr_creds_t *c, const lr_owner_t *cur, uint32_t *mode) 
 
 /* ── security.*、trusted.*、文件能力──────────────────────────── */
 
+static int is_acl_name(const char *name) {
+  return !strcmp(name, LR_ACL_XATTR_ACCESS) || !strcmp(name, LR_ACL_XATTR_DEFAULT);
+}
+
 int lr_xattr_host_name(const char *guest, char *host, size_t n) {
   if (!strncmp(guest, LR_XATTR_PRIV, sizeof LR_XATTR_PRIV - 1)) return -1;
-  if (!strncmp(guest, "security.", 9) || !strncmp(guest, "trusted.", 8)) {
+  if (!strncmp(guest, "security.", 9) || !strncmp(guest, "trusted.", 8) || is_acl_name(guest)) {
     snprintf(host, n, "%s%s", LR_XATTR_MAPPED, guest);
     return 1;
   }
@@ -347,11 +351,15 @@ const char *lr_xattr_guest_name(const lr_creds_t *c, const char *host) {
     return lr_xattr_may_read(c, g) ? g : NULL;
   }
   if (!strncmp(host, LR_XATTR_PRIV, sizeof LR_XATTR_PRIV - 1)) return NULL;
-  if (!strncmp(host, "security.", 9) || !strncmp(host, "trusted.", 8)) return NULL; /* 宿主自己的（SELinux 的标签之类）：不是客体的 */
+  if (!strncmp(host, "security.", 9) || !strncmp(host, "trusted.", 8) || is_acl_name(host)) return NULL;
   return host;
 }
 
 long lr_xattr_may_write(const lr_creds_t *c, const lr_owner_t *owner, const char *guest) {
+  if (is_acl_name(guest)) {
+    const lr_owner_t o = own_or_root(owner);
+    return (o.uid == c->uid.fs || capable_wrt(c, &o, LR_CAP_FOWNER)) ? 0 : -EPERM;
+  }
   if (!strcmp(guest, "security.capability")) {
     const lr_owner_t o = own_or_root(owner);
     return capable_wrt(c, &o, LR_CAP_SETFCAP) ? 0 : -EPERM;
@@ -363,9 +371,208 @@ int lr_xattr_may_read(const lr_creds_t *c, const char *guest) {
   return strncmp(guest, "trusted.", 8) || lr_creds_ns_capable(c, NULL, LR_CAP_SYS_ADMIN);
 }
 
+static uint16_t le16(const unsigned char *b) { return (uint16_t)b[0] | (uint16_t)((uint16_t)b[1] << 8); }
+static void put16(unsigned char *b, uint16_t v) {
+  b[0] = (unsigned char)(v & 0xffu);
+  b[1] = (unsigned char)((v >> 8) & 0xffu);
+}
 static uint32_t le32(const unsigned char *b) { return (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24; }
 static void put32(unsigned char *b, uint32_t v) {
   for (int i = 0; i < 4; i++) b[i] = (unsigned char)(v >> (8 * i));
+}
+
+long lr_acl_to_disk(const lr_creds_t *c, const lr_owner_t *owner, int is_default,
+                    const void *in, size_t in_len, uint32_t cur_mode, uint32_t *new_mode,
+                    unsigned char *out, size_t out_cap, int *out_remove) {
+  if (out_remove) *out_remove = 0;
+  if (!in || in_len < 4) return -EINVAL;
+  const unsigned char *b = in;
+  if (le32(b) != LR_ACL_XATTR_VERSION) return -EOPNOTSUPP;
+  long rc = lr_xattr_may_write(c, owner, is_default ? LR_ACL_XATTR_DEFAULT : LR_ACL_XATTR_ACCESS);
+  if (rc) return rc;
+  if (in_len == 4) {
+    if (!is_default) return -EINVAL;
+    if (out_remove) *out_remove = 1;
+    if (new_mode) *new_mode = cur_mode;
+    return 0;
+  }
+  if ((in_len - 4) % 8 != 0) return -EINVAL;
+  const size_t n = (in_len - 4) / 8;
+  if (n < 3 || n > LR_ACL_MAX_ENTRIES) return -EINVAL;
+  if (in_len > out_cap) return -ERANGE;
+
+  put32(out, LR_ACL_XATTR_VERSION);
+  int state = 0, has_ext = 0, saw_mask = 0;
+  uint32_t prev_uid = 0, prev_gid = 0;
+  int have_prev_uid = 0, have_prev_gid = 0;
+  uint32_t uobj_perm = 0, gobj_perm = 0, mask_perm = 0, other_perm = 0;
+
+  for (size_t i = 0; i < n; i++) {
+    const unsigned char *e = b + 4 + i * 8;
+    unsigned char *d = out + 4 + i * 8;
+    const uint16_t tag = le16(e);
+    const uint16_t perm = le16(e + 2);
+    const uint32_t id = le32(e + 4);
+    uint32_t out_id = id;
+    if (perm & ~7u) return -EINVAL;
+    switch (tag) {
+      case LR_ACL_USER_OBJ:
+        if (state != 0 || id != LR_ACL_UNDEFINED_ID) return -EINVAL;
+        uobj_perm = perm;
+        state = 1;
+        break;
+      case LR_ACL_USER: {
+        if (state != 1 || id == LR_ACL_UNDEFINED_ID) return -EINVAL;
+        const uint32_t kid = lr_userns_make_k(c->ns, LR_UNS_UID, id);
+        if (kid == LR_NO_ID) return -EINVAL;
+        if (have_prev_uid && kid <= prev_uid) return -EINVAL;
+        prev_uid = kid;
+        have_prev_uid = 1;
+        out_id = kid;
+        has_ext = 1;
+        break;
+      }
+      case LR_ACL_GROUP_OBJ:
+        if (state != 1 || id != LR_ACL_UNDEFINED_ID) return -EINVAL;
+        gobj_perm = perm;
+        state = 2;
+        break;
+      case LR_ACL_GROUP: {
+        if (state != 2 || id == LR_ACL_UNDEFINED_ID) return -EINVAL;
+        const uint32_t kgid = lr_userns_make_k(c->ns, LR_UNS_GID, id);
+        if (kgid == LR_NO_ID) return -EINVAL;
+        if (have_prev_gid && kgid <= prev_gid) return -EINVAL;
+        prev_gid = kgid;
+        have_prev_gid = 1;
+        out_id = kgid;
+        has_ext = 1;
+        break;
+      }
+      case LR_ACL_MASK:
+        if (state != 2 || id != LR_ACL_UNDEFINED_ID) return -EINVAL;
+        mask_perm = perm;
+        saw_mask = 1;
+        state = 3;
+        break;
+      case LR_ACL_OTHER:
+        if ((state != 2 && state != 3) || id != LR_ACL_UNDEFINED_ID) return -EINVAL;
+        if (has_ext && !saw_mask) return -EINVAL;
+        other_perm = perm;
+        state = 4;
+        break;
+      default:
+        return -EINVAL;
+    }
+    put16(d, tag);
+    put16(d + 2, perm);
+    put32(d + 4, out_id);
+  }
+  if (state != 4 || (has_ext && !saw_mask)) return -EINVAL;
+  if (saw_mask) has_ext = 1;
+
+  if (!is_default) {
+    const lr_owner_t o = own_or_root(owner);
+    uint32_t m = (cur_mode & ~0777u) | (uobj_perm << 6) | ((saw_mask ? mask_perm : gobj_perm) << 3) | other_perm;
+    if ((m & 02000u) && !in_group(c, o.gid) && !capable_wrt(c, &o, LR_CAP_FSETID)) m &= ~02000u;
+    if (new_mode) *new_mode = m;
+    if (!has_ext) {
+      if (out_remove) *out_remove = 1;
+      return 0;
+    }
+  } else if (new_mode) {
+    *new_mode = cur_mode;
+  }
+  return (long)in_len;
+}
+
+long lr_acl_from_disk(const lr_creds_t *c, const void *raw, size_t raw_len,
+                      unsigned char *out, size_t out_cap) {
+  if (!raw || raw_len < 4 || ((raw_len - 4) % 8 != 0)) return -EINVAL;
+  const unsigned char *b = raw;
+  if (le32(b) != LR_ACL_XATTR_VERSION) return -EINVAL;
+  const size_t n = (raw_len - 4) / 8;
+  if (n < 3 || n > LR_ACL_MAX_ENTRIES) return -EINVAL;
+  if (raw_len > out_cap) return -ERANGE;
+  put32(out, LR_ACL_XATTR_VERSION);
+  for (size_t i = 0; i < n; i++) {
+    const unsigned char *e = b + 4 + i * 8;
+    unsigned char *d = out + 4 + i * 8;
+    const uint16_t tag = le16(e);
+    const uint16_t perm = le16(e + 2);
+    uint32_t id = le32(e + 4);
+    if (tag == LR_ACL_USER) {
+      const uint32_t v = lr_userns_from_k(c->ns, LR_UNS_UID, id);
+      id = v == LR_NO_ID ? 65534u : v;
+    } else if (tag == LR_ACL_GROUP) {
+      const uint32_t v = lr_userns_from_k(c->ns, LR_UNS_GID, id);
+      id = v == LR_NO_ID ? 65534u : v;
+    }
+    put16(d, tag);
+    put16(d + 2, perm);
+    put32(d + 4, id);
+  }
+  return (long)raw_len;
+}
+
+long lr_acl_chmod(unsigned char *buf, size_t len, uint32_t mode) {
+  if (!buf || len < 4 || ((len - 4) % 8 != 0) || le32(buf) != LR_ACL_XATTR_VERSION) return -EINVAL;
+  const size_t n = (len - 4) / 8;
+  if (n < 3 || n > LR_ACL_MAX_ENTRIES) return -EINVAL;
+  int has_mask = 0;
+  for (size_t i = 0; i < n; i++)
+    if (le16(buf + 4 + i * 8) == LR_ACL_MASK) has_mask = 1;
+  for (size_t i = 0; i < n; i++) {
+    unsigned char *e = buf + 4 + i * 8;
+    const uint16_t tag = le16(e);
+    if (tag == LR_ACL_USER_OBJ) put16(e + 2, (uint16_t)((mode >> 6) & 7u));
+    else if (tag == LR_ACL_MASK || (!has_mask && tag == LR_ACL_GROUP_OBJ)) put16(e + 2, (uint16_t)((mode >> 3) & 7u));
+    else if (tag == LR_ACL_OTHER) put16(e + 2, (uint16_t)(mode & 7u));
+  }
+  return 0;
+}
+
+long lr_acl_inherit(const void *def_raw, size_t def_len, uint32_t create_mode, int is_dir,
+                    uint32_t *out_mode, unsigned char *out_acc, size_t out_cap, int *out_has_ext) {
+  (void)is_dir;
+  if (out_has_ext) *out_has_ext = 0;
+  if (!def_raw || def_len < 4 || ((def_len - 4) % 8 != 0)) return -EINVAL;
+  const unsigned char *b = def_raw;
+  if (le32(b) != LR_ACL_XATTR_VERSION) return -EINVAL;
+  const size_t n = (def_len - 4) / 8;
+  if (n < 3 || n > LR_ACL_MAX_ENTRIES) return -EINVAL;
+  if (def_len > out_cap) return -ERANGE;
+  memcpy(out_acc, b, def_len);
+
+  int has_mask = 0, has_ext = 0;
+  for (size_t i = 0; i < n; i++) {
+    const uint16_t tag = le16(out_acc + 4 + i * 8);
+    if (tag == LR_ACL_MASK) has_mask = 1, has_ext = 1;
+    else if (tag == LR_ACL_USER || tag == LR_ACL_GROUP) has_ext = 1;
+  }
+  uint32_t uobj = (create_mode >> 6) & 7u;
+  uint32_t grp = (create_mode >> 3) & 7u;
+  uint32_t oth = create_mode & 7u;
+  for (size_t i = 0; i < n; i++) {
+    unsigned char *e = out_acc + 4 + i * 8;
+    const uint16_t tag = le16(e);
+    uint16_t perm = le16(e + 2);
+    if (tag == LR_ACL_USER_OBJ) {
+      perm &= (uint16_t)uobj;
+      put16(e + 2, perm);
+      uobj = perm;
+    } else if (tag == LR_ACL_MASK || (!has_mask && tag == LR_ACL_GROUP_OBJ)) {
+      perm &= (uint16_t)grp;
+      put16(e + 2, perm);
+      grp = perm;
+    } else if (tag == LR_ACL_OTHER) {
+      perm &= (uint16_t)oth;
+      put16(e + 2, perm);
+      oth = perm;
+    }
+  }
+  if (out_mode) *out_mode = (create_mode & ~0777u) | (uobj << 6) | (grp << 3) | oth;
+  if (out_has_ext) *out_has_ext = has_ext;
+  return (long)def_len;
 }
 #define VFS_CAP_REV_MASK 0xff000000u
 #define VFS_CAP_REV_1 0x01000000u
@@ -822,6 +1029,8 @@ typedef struct lr_ndev {
   struct lr_ndev *next;
   const lr_nsobj_t *ns;
   int index, up, ever, mtu;
+  uint8_t kind; /* LR_IFK_VETH, LR_IFK_DUMMY, or LR_IFK_BRIDGE. */
+  int master;   /* Master bridge ifindex (0 if unenslaved). */
   char name[16];
   uint8_t hw[6];
   struct lr_ndev *peer;
@@ -831,12 +1040,17 @@ typedef struct lr_ncfg {
   struct lr_ncfg *next;
   const lr_nsobj_t *ns;
   int next_idx, dying;
-  uint8_t tex[32]; /* 哪几张路由表建过了（256 位） */
-  lr_naddr_t *a;   /* 地址：同一块网卡的照链表的次序（不同网卡的混着放，取的时候照号分） */
+  uint8_t tex[32];  /* IPv4 routing tables created (256-bit mask). */
+  uint8_t tex6[32]; /* IPv6 routing tables created (256-bit mask). */
+  lr_naddr_t *a;
   size_t na, ca;
   lr_nroute_t *r;
   size_t nr, cr;
-  uint64_t lost[4]; /* lo 的计数 */
+  lr_naddr6_t *a6;
+  size_t na6, ca6;
+  lr_nroute6_t *r6;
+  size_t nr6, cr6;
+  uint64_t lost[4]; /* lo packet/byte counters. */
   const lr_nsobj_t *nsid[16];
   int nnsid;
 } lr_ncfg_t;
@@ -853,6 +1067,33 @@ static int g_nc_v6 = -1;
 void lr_netcfg_set_v6(int v6) { g_nc_v6 = v6; }
 
 static uint32_t pmask(int plen) { return plen <= 0 ? 0 : plen >= 32 ? 0xffffffffu : 0xffffffffu << (32 - plen); }
+static int v6_zero(const uint8_t a[16]) {
+  static const uint8_t z[16];
+  return memcmp(a, z, 16) == 0;
+}
+static int v6_eq(const uint8_t a[16], const uint8_t b[16]) { return memcmp(a, b, 16) == 0; }
+static int v6_cmp(const uint8_t a[16], const uint8_t b[16]) { return memcmp(a, b, 16); }
+static int v6_mask_match(const uint8_t a[16], const uint8_t b[16], int plen) {
+  if (plen <= 0) return 1;
+  if (plen >= 128) return memcmp(a, b, 16) == 0;
+  const int full = plen >> 3, rem = plen & 7;
+  if (full && memcmp(a, b, (size_t)full) != 0) return 0;
+  if (!rem) return 1;
+  const uint8_t m = (uint8_t)(0xffu << (8 - rem));
+  return ((a[full] ^ b[full]) & m) == 0;
+}
+static void v6_apply_mask(uint8_t out[16], const uint8_t in[16], int plen) {
+  if (plen <= 0) { memset(out, 0, 16); return; }
+  if (plen >= 128) { memcpy(out, in, 16); return; }
+  const int full = plen >> 3, rem = plen & 7;
+  memcpy(out, in, 16);
+  if (rem) {
+    out[full] &= (uint8_t)(0xffu << (8 - rem));
+    if (full + 1 < 16) memset(out + full + 1, 0, (size_t)(15 - full));
+  } else if (full < 16) {
+    memset(out + full, 0, (size_t)(16 - full));
+  }
+}
 static uint32_t nc_now(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -891,10 +1132,20 @@ static int dev_up(const lr_nsobj_t *ns, int idx) {
   const lr_ndev_t *d = dev_by_idx(ns, idx);
   return d && d->up;
 }
+static int dev_carrier_d(const lr_ndev_t *d) {
+  if (!d || !d->up) return 0;
+  if (d->kind == LR_IFK_DUMMY) return 1;
+  if (d->kind == LR_IFK_VETH) return d->peer && d->peer->up;
+  if (d->kind == LR_IFK_BRIDGE) {
+    for (const lr_ndev_t *p = g_ndevs; p; p = p->next)
+      if (p->ns == d->ns && p->master == d->index && p->kind != LR_IFK_BRIDGE && dev_carrier_d(p)) return 1;
+    return 0;
+  }
+  return 0;
+}
 static int dev_carrier(const lr_nsobj_t *ns, int idx) {
   if (idx == 1) return 1;
-  const lr_ndev_t *d = dev_by_idx(ns, idx);
-  return d && d->up && d->peer && d->peer->up;
+  return dev_carrier_d(dev_by_idx(ns, idx));
 }
 static int nsid_of(lr_ncfg_t *c, const lr_nsobj_t *o) {
   for (int i = 0; i < c->nnsid; i++)
@@ -923,12 +1174,20 @@ static void lo_if(const lr_nsobj_t *ns, const lr_ncfg_t *c, lr_netif_t *f) {
 static void veth_if(lr_ncfg_t *c, const lr_ndev_t *d, lr_netif_t *f) {
   memset(f, 0, sizeof *f);
   snprintf(f->name, sizeof f->name, "%s", d->name);
-  const int carrier = d->up && d->peer && d->peer->up;
-  f->index = d->index, f->flags = 0x1002 /* BROADCAST|MULTICAST */ | (d->up ? 1 : 0) | (carrier ? 0x40 : 0), f->mtu = d->mtu, f->hwfam = 1, f->txq = 1000;
+  const int carrier = dev_carrier_d(d);
+  const int base_flags = d->kind == LR_IFK_DUMMY ? 0x82 /* BROADCAST|NOARP */ : 0x1002 /* BROADCAST|MULTICAST */;
+  f->index = d->index, f->flags = base_flags | (d->up ? 1 : 0) | (carrier ? 0x40 : 0), f->mtu = d->mtu, f->hwfam = 1, f->txq = 1000;
   memcpy(f->hw, d->hw, 6);
-  f->veth = 1, f->ever = (uint8_t)d->ever;
-  f->link = d->peer ? d->peer->index : 0;
-  f->link_nsid = d->peer && d->peer->ns != d->ns && c ? nsid_of(c, d->peer->ns) : -1;
+  f->veth = d->kind ? d->kind : LR_IFK_VETH;
+  f->ever = (uint8_t)d->ever;
+  f->master = d->master;
+  if (d->kind == LR_IFK_VETH) {
+    f->link = d->peer ? d->peer->index : 0;
+    f->link_nsid = d->peer && d->peer->ns != d->ns && c ? nsid_of(c, d->peer->ns) : -1;
+  } else {
+    f->link = 0;
+    f->link_nsid = -1;
+  }
   const lr_naddr_t *p = first_prim(c, d->index);
   if (p) f->addr = p->local, f->mask = pmask(p->plen);
   memcpy(f->st, d->st, sizeof f->st);
@@ -1017,6 +1276,25 @@ static void ev_v6lo(lr_ncfg_t *c, int type, int route) {
   memset(&e, 0, sizeof e);
   e.ns = c->ns, e.type = type, e.group = route ? 11 : 9, e.v6lo = 1;
   ev_push(c, &e);
+}
+static int rt6_linkdown(const lr_nsobj_t *ns, const lr_nroute6_t *r) { return r->oif > 1 && !dev_carrier(ns, r->oif); }
+static void ev_addr6(lr_ncfg_t *c, int type, const lr_naddr6_t *a, uint32_t seq, uint32_t pid) {
+  lr_nev_t e;
+  memset(&e, 0, sizeof e);
+  e.ns = c->ns, e.type = type, e.group = 9, e.seq = seq, e.pid = pid, e.is_v6 = 1, e.addr6 = *a;
+  ev_push(c, &e);
+}
+static void ev_route6(lr_ncfg_t *c, int type, const lr_nroute6_t *r, uint32_t seq, uint32_t pid) {
+  lr_nev_t e;
+  memset(&e, 0, sizeof e);
+  e.ns = c->ns, e.type = type, e.group = 11, e.seq = seq, e.pid = pid, e.is_v6 = 1, e.rt6 = *r;
+  if (rt6_linkdown(c->ns, r)) e.rt6.flags |= 16;
+  ev_push(c, &e);
+}
+static void bridge_carrier_notify(const lr_nsobj_t *ns, int br_idx, int old_carrier) {
+  if (!br_idx) return;
+  const int now = dev_carrier(ns, br_idx);
+  if (now != old_carrier) ev_link(nc_find(ns), 16, br_idx, 0, 0, 0);
 }
 size_t lr_netcfg_take_events(lr_nev_t *out, size_t cap) {
   size_t k = 0;
@@ -1446,6 +1724,399 @@ long lr_netcfg_lookup(const lr_nsobj_t *ns, uint32_t dst, lr_nroute_t *out) {
   return r;
 }
 
+/* ── IPv6 address and route tables ── */
+static int rt6_same(const lr_nroute6_t *a, const lr_nroute6_t *b) {
+  return a->table == b->table && a->dlen == b->dlen && v6_eq(a->dst, b->dst) && a->type == b->type && a->scope == b->scope &&
+         a->proto == b->proto && a->has_prefsrc == b->has_prefsrc && (!a->has_prefsrc || v6_eq(a->prefsrc, b->prefsrc)) &&
+         a->oif == b->oif && a->has_gw == b->has_gw && (!a->has_gw || v6_eq(a->gw, b->gw)) && a->prio == b->prio;
+}
+static int rt6_push(lr_ncfg_t *c, const lr_nroute6_t *r) {
+  if (c->nr6 == c->cr6) {
+    const size_t nc = c->cr6 ? c->cr6 * 2 : 16;
+    lr_nroute6_t *x = realloc(c->r6, nc * sizeof *x);
+    if (!x) return -ENOMEM;
+    c->r6 = x, c->cr6 = nc;
+  }
+  c->r6[c->nr6++] = *r;
+  c->tex6[r->table >> 3] |= (uint8_t)(1u << (r->table & 7));
+  return 0;
+}
+static void rt6_drop_at(lr_ncfg_t *c, size_t i) {
+  memmove(&c->r6[i], &c->r6[i + 1], (c->nr6 - i - 1) * sizeof *c->r6);
+  c->nr6--;
+}
+static void rt6_add_k(lr_ncfg_t *c, lr_nroute6_t r, int emit) {
+  for (size_t i = 0; i < c->nr6; i++)
+    if (rt6_same(&c->r6[i], &r)) return;
+  if (rt6_push(c, &r) == 0 && emit) ev_route6(c, 24, &r, 0, 0);
+}
+static void rt6_del_k(lr_ncfg_t *c, int table, int type, const uint8_t dst[16], int dlen, int oif, int emit) {
+  for (size_t i = 0; i < c->nr6; i++) {
+    const lr_nroute6_t *x = &c->r6[i];
+    if (x->table != table || x->type != type || x->dlen != dlen || !v6_eq(x->dst, dst) || x->oif != oif) continue;
+    const lr_nroute6_t d = *x;
+    rt6_drop_at(c, i);
+    if (emit) ev_route6(c, 25, &d, 0, 0);
+    return;
+  }
+}
+static void rt6_flush_dev(lr_ncfg_t *c, int idx, int all) {
+  for (size_t i = 0; c && i < c->nr6;)
+    if (c->r6[i].oif == idx && (all || c->r6[i].table != 255)) rt6_drop_at(c, i);
+    else i++;
+}
+static lr_nroute6_t rt6_mk(int table, int type, int scope, const uint8_t dst[16], int dlen, int oif, uint32_t prio) {
+  lr_nroute6_t r;
+  memset(&r, 0, sizeof r);
+  r.table = (uint8_t)table;
+  r.type = (uint8_t)type;
+  r.proto = 2; /* RTPROT_KERNEL */
+  r.scope = (uint8_t)scope;
+  v6_apply_mask(r.dst, dst, dlen);
+  r.dlen = (uint8_t)dlen;
+  r.oif = oif;
+  r.prio = prio;
+  return r;
+}
+static const lr_nroute6_t *rt6_find(const lr_ncfg_t *c, const uint8_t dst[16]) {
+  const lr_nroute6_t *best = NULL;
+  for (size_t i = 0; c && i < c->nr6; i++) {
+    const lr_nroute6_t *r = &c->r6[i];
+    if (r->table != 254 && r->table != 255) continue;
+    if (!v6_mask_match(dst, r->dst, r->dlen)) continue;
+    if (!best || r->dlen > best->dlen || (r->dlen == best->dlen && r->table == 255 && best->table != 255) ||
+        (r->dlen == best->dlen && r->table == best->table && r->prio < best->prio)) {
+      best = r;
+    }
+  }
+  return best;
+}
+static int nc_local6(const lr_ncfg_t *c, const uint8_t a[16]) {
+  const lr_nroute6_t *r = rt6_find(c, a);
+  return r && r->type == 2;
+}
+static void sel_addr6(const lr_ncfg_t *c, int oif, const uint8_t dst[16], uint8_t out[16], int *has_out) {
+  *has_out = 0;
+  int have_fb = 0;
+  uint8_t fb[16];
+  for (size_t i = 0; c && i < c->na6; i++) {
+    const lr_naddr6_t *a = &c->a6[i];
+    if (a->ifindex != oif) continue;
+    if (dst && v6_mask_match(dst, a->addr, a->plen)) {
+      memcpy(out, a->addr, 16);
+      *has_out = 1;
+      return;
+    }
+    if (!have_fb) {
+      memcpy(fb, a->addr, 16);
+      have_fb = 1;
+    }
+  }
+  if (have_fb) {
+    memcpy(out, fb, 16);
+    *has_out = 1;
+    return;
+  }
+  for (size_t i = 0; c && i < c->na6; i++) {
+    const lr_naddr6_t *a = &c->a6[i];
+    if (a->ifindex != 1 && a->scope == 0) {
+      memcpy(out, a->addr, 16);
+      *has_out = 1;
+      return;
+    }
+  }
+}
+static void fib6_add_ifa(lr_ncfg_t *c, const lr_naddr6_t *a, int emit) {
+  rt6_add_k(c, rt6_mk(255, 2, 0, a->addr, 128, a->ifindex, 0), emit);
+  if (!dev_up(c->ns, a->ifindex)) return;
+  if (a->ifindex != 1 && a->plen < 128) {
+    uint8_t pfx[16];
+    v6_apply_mask(pfx, a->addr, a->plen);
+    if (!v6_zero(pfx)) rt6_add_k(c, rt6_mk(254, 1, 0, pfx, a->plen, a->ifindex, 256), emit);
+  }
+}
+static void fib6_del_ifa(lr_ncfg_t *c, const lr_naddr6_t *a, int dead, int emit) {
+  int keep_local = 0, keep_pfx = 0;
+  uint8_t pfx[16];
+  v6_apply_mask(pfx, a->addr, a->plen);
+  for (size_t i = 0; !dead && i < c->na6; i++) {
+    const lr_naddr6_t *x = &c->a6[i];
+    if (x->ifindex != a->ifindex) continue;
+    if (v6_eq(x->addr, a->addr)) keep_local = 1;
+    if (a->plen < 128 && x->plen == a->plen) {
+      uint8_t xp[16];
+      v6_apply_mask(xp, x->addr, x->plen);
+      if (v6_eq(xp, pfx)) keep_pfx = 1;
+    }
+  }
+  if (!keep_pfx && a->ifindex != 1 && a->plen < 128 && !v6_zero(pfx))
+    rt6_del_k(c, 254, 1, pfx, a->plen, a->ifindex, emit);
+  if (!keep_local)
+    rt6_del_k(c, 255, 2, a->addr, 128, a->ifindex, emit);
+}
+static void addr6_remove_at(lr_ncfg_t *c, size_t i, int dead, int emit, uint32_t seq, uint32_t pid) {
+  const lr_naddr6_t a = c->a6[i];
+  memmove(&c->a6[i], &c->a6[i + 1], (c->na6 - i - 1) * sizeof *c->a6);
+  c->na6--;
+  if (emit) ev_addr6(c, 21, &a, seq, pid);
+  fib6_del_ifa(c, &a, dead, emit);
+}
+static void dev_addrs6_gone(lr_ncfg_t *c, int idx) {
+  for (size_t i = 0; c && i < c->na6;)
+    if (c->a6[i].ifindex == idx) addr6_remove_at(c, i, 1, 1, 0, 0);
+    else i++;
+}
+static void lo_v6_set(lr_ncfg_t *c, int up) {
+  static const uint8_t v6lo[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+  if (up) {
+    int has = 0;
+    for (size_t i = 0; i < c->na6 && !has; i++)
+      has = c->a6[i].ifindex == 1 && v6_eq(c->a6[i].addr, v6lo);
+    if (!has) {
+      if (c->na6 == c->ca6) {
+        const size_t nc = c->ca6 ? c->ca6 * 2 : 8;
+        lr_naddr6_t *x = realloc(c->a6, nc * sizeof *x);
+        if (!x) return;
+        c->a6 = x, c->ca6 = nc;
+      }
+      lr_naddr6_t a;
+      memset(&a, 0, sizeof a);
+      a.ifindex = 1;
+      memcpy(a.addr, v6lo, 16);
+      a.plen = 128;
+      a.scope = 254;
+      a.flags = 0x80;
+      a.proto = 1; /* IFAPROT_KERNEL_LO */
+      a.stamp = nc_now();
+      c->a6[c->na6++] = a;
+    }
+    for (size_t i = 0; i < c->na6; i++)
+      if (c->a6[i].ifindex == 1) {
+        const lr_naddr6_t s = c->a6[i];
+        fib6_add_ifa(c, &s, 0);
+      }
+  } else {
+    rt6_flush_dev(c, 1, 0);
+    for (size_t i = 0; i < c->na6;)
+      if (c->a6[i].ifindex == 1 && v6_eq(c->a6[i].addr, v6lo)) addr6_remove_at(c, i, 0, 0, 0, 0);
+      else i++;
+  }
+}
+long lr_netcfg_addr6_add(lr_nsobj_t *ns, const lr_naddr6_t *in, int nlflags, uint32_t seq, uint32_t pid) {
+  if (in->plen > 128) return -EINVAL;
+  pthread_mutex_lock(&g_ncfg);
+  lr_ncfg_t *c = nc_get(ns);
+  long r = 0;
+  if (!c) r = -ENOMEM;
+  else if (!dev_exists(ns, in->ifindex)) r = -ENODEV;
+  else {
+    size_t hit = (size_t)-1;
+    for (size_t i = 0; i < c->na6 && hit == (size_t)-1; i++)
+      if (c->a6[i].ifindex == in->ifindex && v6_eq(c->a6[i].addr, in->addr)) hit = i;
+    if (hit != (size_t)-1) {
+      if ((nlflags & 0x200 /* EXCL */) || !(nlflags & 0x100 /* REPLACE */)) r = -EEXIST;
+      else ev_addr6(c, 20, &c->a6[hit], seq, pid);
+    } else {
+      if (c->na6 == c->ca6) {
+        const size_t nc = c->ca6 ? c->ca6 * 2 : 8;
+        lr_naddr6_t *x = realloc(c->a6, nc * sizeof *x);
+        if (!x) r = -ENOMEM;
+        else c->a6 = x, c->ca6 = nc;
+      }
+      if (!r) {
+        lr_naddr6_t a = *in;
+        a.flags = (uint8_t)(a.flags | 0x80u);
+        a.stamp = nc_now();
+        c->a6[c->na6++] = a;
+        ev_addr6(c, 20, &a, seq, pid);
+        fib6_add_ifa(c, &a, 1);
+      }
+    }
+  }
+  pthread_mutex_unlock(&g_ncfg);
+  return r;
+}
+long lr_netcfg_addr6_del(lr_nsobj_t *ns, const lr_naddr6_t *in, uint32_t seq, uint32_t pid) {
+  pthread_mutex_lock(&g_ncfg);
+  lr_ncfg_t *c = nc_find(ns);
+  long r = -EADDRNOTAVAIL;
+  if (!dev_exists(ns, in->ifindex)) r = -ENODEV;
+  for (size_t i = 0; c && r == -EADDRNOTAVAIL && i < c->na6; i++) {
+    const lr_naddr6_t *x = &c->a6[i];
+    if (x->ifindex != in->ifindex || x->plen != in->plen || !v6_eq(x->addr, in->addr)) continue;
+    addr6_remove_at(c, i, 0, 1, seq, pid);
+    r = 0;
+  }
+  pthread_mutex_unlock(&g_ncfg);
+  return r;
+}
+size_t lr_netcfg_addrs6(const lr_nsobj_t *ns, lr_naddr6_t *out, size_t cap) {
+  size_t k = 0;
+  pthread_mutex_lock(&g_ncfg);
+  const lr_ncfg_t *c = nc_find(ns);
+  for (int last = 0; c;) {
+    int idx = 0;
+    for (size_t i = 0; i < c->na6; i++)
+      if (c->a6[i].ifindex > last && (!idx || c->a6[i].ifindex < idx)) idx = c->a6[i].ifindex;
+    if (!idx) break;
+    for (size_t i = 0; i < c->na6; i++)
+      if (c->a6[i].ifindex == idx) {
+        if (k < cap) out[k] = c->a6[i];
+        k++;
+      }
+    last = idx;
+  }
+  pthread_mutex_unlock(&g_ncfg);
+  return k;
+}
+static int rt6_before(const lr_nroute6_t *a, const lr_nroute6_t *b) {
+  if (a->table != b->table) return a->table < b->table;
+  const int cmp = v6_cmp(a->dst, b->dst);
+  if (cmp) return cmp < 0;
+  if (a->dlen != b->dlen) return a->dlen < b->dlen;
+  return a->prio < b->prio;
+}
+size_t lr_netcfg_routes6(const lr_nsobj_t *ns, lr_nroute6_t *out, size_t cap) {
+  pthread_mutex_lock(&g_ncfg);
+  const lr_ncfg_t *c = nc_find(ns);
+  const size_t n = c ? c->nr6 : 0;
+  size_t k = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (k < cap) {
+      out[k] = c->r6[i];
+      out[k].flags = rt6_linkdown(ns, &c->r6[i]) ? 16 : 0;
+      for (size_t j = k; j > 0 && rt6_before(&out[j], &out[j - 1]); j--) {
+        const lr_nroute6_t t = out[j];
+        out[j] = out[j - 1];
+        out[j - 1] = t;
+      }
+    }
+    k++;
+  }
+  pthread_mutex_unlock(&g_ncfg);
+  return n;
+}
+int lr_netcfg_table6_exists(const lr_nsobj_t *ns, int table) {
+  pthread_mutex_lock(&g_ncfg);
+  const lr_ncfg_t *c = nc_find(ns);
+  const int r = c && table >= 0 && table < 256 && (c->tex6[table >> 3] & (1u << (table & 7)));
+  pthread_mutex_unlock(&g_ncfg);
+  return r;
+}
+long lr_netcfg_route6_add(lr_nsobj_t *ns, const lr_nroute6_t *in, int nlflags, uint32_t seq, uint32_t pid) {
+  lr_nroute6_t r = *in;
+  if (!r.table) r.table = 254;
+  r.flags = 0;
+  uint8_t masked[16];
+  if (r.dlen > 128) return -EINVAL;
+  v6_apply_mask(masked, r.dst, r.dlen);
+  if (!v6_eq(masked, r.dst)) return -EINVAL;
+  if (r.type < 1 || r.type > 9 || r.type == 4 || r.type == 5) return -EINVAL;
+  pthread_mutex_lock(&g_ncfg);
+  lr_ncfg_t *c = nc_get(ns);
+  long e = 0;
+  if (!c) e = -ENOMEM;
+  const int needs_dev = r.type == 1 || r.type == 2 || r.type == 3;
+  if (!e && needs_dev) {
+    if (r.has_gw) {
+      const lr_nroute6_t *g = rt6_find(c, r.gw);
+      if (!g || (g->type != 1 && g->type != 2) || g->has_gw) e = g ? -EINVAL : -ENETUNREACH;
+      if (!e && r.oif && g->oif != r.oif) e = -EINVAL;
+      if (!e) r.oif = g->oif;
+    } else if (!r.oif) {
+      e = -ENODEV;
+    }
+    if (!e && !dev_exists(ns, r.oif)) e = -ENODEV;
+    if (!e && r.table != 255 && !dev_up(ns, r.oif)) e = -ENETDOWN;
+  } else if (!e) {
+    r.oif = 0;
+    r.has_gw = 0;
+    memset(r.gw, 0, 16);
+  }
+  if (!e && r.has_prefsrc && !(r.type == 2 && v6_eq(r.prefsrc, r.dst)) && !nc_local6(c, r.prefsrc)) e = -EINVAL;
+  if (!e) {
+    size_t hit = (size_t)-1;
+    for (size_t i = 0; i < c->nr6 && hit == (size_t)-1; i++)
+      if (c->r6[i].table == r.table && c->r6[i].dlen == r.dlen && v6_eq(c->r6[i].dst, r.dst) && c->r6[i].prio == r.prio) hit = i;
+    if (hit != (size_t)-1 && (nlflags & 0x100 /* REPLACE */)) {
+      c->r6[hit] = r;
+      ev_route6(c, 24, &r, seq, pid);
+    } else if (hit != (size_t)-1 && ((nlflags & 0x200 /* EXCL */) || rt6_same(&c->r6[hit], &r))) {
+      e = -EEXIST;
+    } else if (!(nlflags & 0x400 /* CREATE */)) {
+      e = -ENOENT;
+    } else if ((e = rt6_push(c, &r)) == 0) {
+      ev_route6(c, 24, &r, seq, pid);
+    }
+  }
+  pthread_mutex_unlock(&g_ncfg);
+  return e;
+}
+long lr_netcfg_route6_del(lr_nsobj_t *ns, const lr_nroute6_t *in, uint32_t seq, uint32_t pid) {
+  const int table = in->table ? in->table : 254;
+  pthread_mutex_lock(&g_ncfg);
+  lr_ncfg_t *c = nc_find(ns);
+  long e = -ESRCH;
+  if (!c || !(c->tex6[table >> 3] & (1u << (table & 7)))) e = -ESRCH;
+  for (size_t i = 0; c && e == -ESRCH && i < c->nr6; i++) {
+    const lr_nroute6_t *x = &c->r6[i];
+    if (x->table != table || x->dlen != in->dlen || !v6_eq(x->dst, in->dst)) continue;
+    if ((in->type && x->type != in->type) || (in->proto && x->proto != in->proto) || (in->oif && x->oif != in->oif) ||
+        (in->has_gw && (!x->has_gw || !v6_eq(x->gw, in->gw))) ||
+        (in->has_prefsrc && (!x->has_prefsrc || !v6_eq(x->prefsrc, in->prefsrc))) ||
+        (in->prio && x->prio != in->prio))
+      continue;
+    const lr_nroute6_t d = *x;
+    rt6_drop_at(c, i);
+    ev_route6(c, 25, &d, seq, pid);
+    e = 0;
+  }
+  pthread_mutex_unlock(&g_ncfg);
+  return e;
+}
+static long nc_lookup6(const lr_ncfg_t *c, const uint8_t dst[16], lr_nroute6_t *out) {
+  const lr_nroute6_t *r = rt6_find(c, dst);
+  if (!r) return -ENETUNREACH;
+  switch (r->type) {
+    case 6: return -EINVAL;
+    case 7: return -EHOSTUNREACH;
+    case 8: return -EACCES;
+    case 9: return -EAGAIN;
+  }
+  memset(out, 0, sizeof *out);
+  out->table = r->table;
+  out->type = r->type;
+  memcpy(out->dst, dst, 16);
+  out->dlen = 128;
+  out->proto = r->proto;
+  out->scope = r->scope;
+  out->prio = r->prio;
+  if (r->has_gw) {
+    memcpy(out->gw, r->gw, 16);
+    out->has_gw = 1;
+  }
+  if (r->type == 2) {
+    out->oif = 1;
+    memcpy(out->prefsrc, r->has_prefsrc ? r->prefsrc : dst, 16);
+    out->has_prefsrc = 1;
+  } else {
+    out->oif = r->oif;
+    if (r->has_prefsrc) {
+      memcpy(out->prefsrc, r->prefsrc, 16);
+      out->has_prefsrc = 1;
+    } else {
+      sel_addr6(c, r->oif, r->has_gw ? r->gw : dst, out->prefsrc, &out->has_prefsrc);
+    }
+  }
+  return 0;
+}
+long lr_netcfg_lookup6(const lr_nsobj_t *ns, const uint8_t dst[16], lr_nroute6_t *out) {
+  pthread_mutex_lock(&g_ncfg);
+  const long r = nc_lookup6(nc_find(ns), dst, out);
+  pthread_mutex_unlock(&g_ncfg);
+  return r;
+}
+
 /* ── 网卡 ── */
 static void lo_count(lr_ncfg_t *c, int pk) {
   c->lost[0] += (uint64_t)pk, c->lost[1] += (uint64_t)pk, c->lost[2] += 64u * (uint64_t)pk, c->lost[3] += 64u * (uint64_t)pk;
@@ -1475,15 +2146,19 @@ static void link_up_k(lr_ncfg_t *c, int idx, int up, uint32_t seq, uint32_t pid)
           const lr_naddr_t s = c->a[i];
           fib_add_ifa(c, &s);
         }
+      lo_v6_set(c, 1);
       if (g_nc_v6 > 0) ev_v6lo(c, 20, 0), ev_v6lo(c, 24, 1);
     } else {
       rt_flush_dev(c, 1, 0);
+      lo_v6_set(c, 0);
       if (g_nc_v6 > 0) ev_v6lo(c, 21, 0), ev_v6lo(c, 25, 1);
     }
     return;
   }
   lr_ndev_t *d = dev_by_idx(ns, idx);
   if (!d || !!d->up == !!up) return;
+  const int old_br_c = d->master ? dev_carrier(d->ns, d->master) : 0;
+  const int old_pbr_c = d->peer && d->peer->master ? dev_carrier(d->peer->ns, d->peer->master) : 0;
   d->up = up;
   if (up) d->ever = 1;
   ev_link(c, 16, idx, 1, seq, pid);
@@ -1493,10 +2168,20 @@ static void link_up_k(lr_ncfg_t *c, int idx, int up, uint32_t seq, uint32_t pid)
         const lr_naddr_t s = c->a[i];
         fib_add_ifa(c, &s);
       }
+    for (size_t i = 0; i < c->na6; i++)
+      if (c->a6[i].ifindex == idx) {
+        const lr_naddr6_t s = c->a6[i];
+        fib6_add_ifa(c, &s, 1);
+      }
   } else {
     rt_flush_dev(c, idx, 0);
+    rt6_flush_dev(c, idx, 0);
   }
-  if (d->peer && d->peer->up) ev_link(nc_find(d->peer->ns), 16, d->peer->index, 0, 0, 0); /* 对面的载波变了（内核 linkwatch，晚一点到） */
+  if (d->peer && d->peer->up) {
+    ev_link(nc_find(d->peer->ns), 16, d->peer->index, 0, 0, 0);
+    if (d->peer->master) bridge_carrier_notify(d->peer->ns, d->peer->master, old_pbr_c);
+  }
+  if (d->master) bridge_carrier_notify(d->ns, d->master, old_br_c);
 }
 void lr_netns_set_up(lr_nsobj_t *ns, int up) {
   pthread_mutex_lock(&g_ncfg);
@@ -1558,7 +2243,7 @@ long lr_netns_setif(lr_nsobj_t *ns, const lr_creds_t *c, unsigned long req, cons
   nm[16] = 0;
   const int idx = lr_netcfg_index_of(ns, nm);
   if (!idx) return -ENODEV;
-  lr_nlinkset_t how = {-1, NULL, 0, NULL, NULL, 0};
+  lr_nlinkset_t how = {-1, NULL, 0, NULL, NULL, 0, 0, 0};
   char nn[17];
   int32_t iv;
   memcpy(&iv, ifr + 16, 4);
@@ -1662,7 +2347,8 @@ long lr_netcfg_veth_add(lr_nsobj_t *ns, const char *name, const char *peer, lr_n
     }
   }
   if (!e) {
-    a->ns = ns, a->mtu = mtu ? mtu : 1500;
+    a->ns = ns, a->mtu = mtu ? mtu : 1500, a->kind = LR_IFK_VETH;
+    b->kind = LR_IFK_VETH;
     if (hw) memcpy(a->hw, hw, 6);
     else rand_mac(a->hw);
     a->index = idx_take(c, 0);
@@ -1679,6 +2365,41 @@ long lr_netcfg_veth_add(lr_nsobj_t *ns, const char *name, const char *peer, lr_n
   pthread_mutex_unlock(&g_ncfg);
   return e;
 }
+static long simple_dev_add(lr_nsobj_t *ns, uint8_t kind, const char *def_name, const char *name,
+                           const uint8_t *hw, int mtu, uint32_t seq, uint32_t pid) {
+  if (mtu && (mtu < 68 || mtu > 65535)) return -EINVAL;
+  pthread_mutex_lock(&g_ncfg);
+  lr_ncfg_t *c = nc_get(ns);
+  long e = !c ? -ENOMEM : 0;
+  lr_ndev_t *d = NULL;
+  if (!e) {
+    d = calloc(1, sizeof *d);
+    if (!d) e = -ENOMEM;
+  }
+  if (!e) e = name_take(c, name && *name ? name : def_name, d->name);
+  if (!e) {
+    d->ns = ns;
+    d->kind = kind;
+    d->mtu = mtu ? mtu : 1500;
+    if (hw) memcpy(d->hw, hw, 6);
+    else rand_mac(d->hw);
+    d->index = idx_take(c, 0);
+    d->next = g_ndevs;
+    g_ndevs = d;
+    ev_link(c, 16, d->index, 0xffffffffu, seq, pid);
+    e = d->index;
+  } else {
+    free(d);
+  }
+  pthread_mutex_unlock(&g_ncfg);
+  return e;
+}
+long lr_netcfg_dummy_add(lr_nsobj_t *ns, const char *name, const uint8_t *hw, int mtu, uint32_t seq, uint32_t pid) {
+  return simple_dev_add(ns, LR_IFK_DUMMY, "dummy%d", name, hw, mtu, seq, pid);
+}
+long lr_netcfg_bridge_add(lr_nsobj_t *ns, const char *name, const uint8_t *hw, int mtu, uint32_t seq, uint32_t pid) {
+  return simple_dev_add(ns, LR_IFK_BRIDGE, "br%d", name, hw, mtu, seq, pid);
+}
 static void dev_unlink(lr_ndev_t *d) {
   for (lr_ndev_t **pp = &g_ndevs; *pp; pp = &(*pp)->next)
     if (*pp == d) {
@@ -1686,15 +2407,35 @@ static void dev_unlink(lr_ndev_t *d) {
       return;
     }
 }
-/* 一块 veth 的地址全丢（内核 inetdev_destroy：dead，照链表一个一个删） */
+/* Drop all IPv4 addresses on an interface when it is removed or moved. */
 static void dev_addrs_gone(lr_ncfg_t *c, int idx) {
   for (size_t i = 0; c && i < c->na;)
     if (c->a[i].ifindex == idx) addr_remove_at(c, i, 1, 0, 0);
     else i++;
 }
-/* 删一对（内核 unregister_netdevice_many：两头都先放下来，再一头一头：地址、剩下的路由、DELLINK） */
+/* Unregister a device (and its peer for veth pairs), detaching any bridge ports. */
 static void veth_del_k(lr_ndev_t *d, uint32_t seq, uint32_t pid) {
   lr_ndev_t *two[2] = {d, d->peer};
+  const lr_nsobj_t *old_br_ns[2] = {NULL, NULL};
+  int old_br[2] = {0, 0}, old_brc[2] = {0, 0};
+  for (int i = 0; i < 2; i++) {
+    lr_ndev_t *x = two[i];
+    if (!x) continue;
+    if (x->kind == LR_IFK_BRIDGE) {
+      for (lr_ndev_t *p = g_ndevs; p; p = p->next) {
+        if (p->ns == x->ns && p->master == x->index) {
+          p->master = 0;
+          ev_link(nc_find(p->ns), 16, p->index, 0, 0, 0);
+        }
+      }
+    }
+    if (x->master) {
+      old_br_ns[i] = x->ns;
+      old_br[i] = x->master;
+      old_brc[i] = dev_carrier(x->ns, x->master);
+      x->master = 0;
+    }
+  }
   for (int i = 0; i < 2; i++) {
     lr_ndev_t *x = two[i];
     if (!x || !x->up) continue;
@@ -1703,6 +2444,7 @@ static void veth_del_k(lr_ndev_t *d, uint32_t seq, uint32_t pid) {
     if (c) {
       ev_link(c, 16, x->index, 1, i ? 0 : seq, i ? 0 : pid);
       rt_flush_dev(c, x->index, 0);
+      rt6_flush_dev(c, x->index, 0);
     }
   }
   for (int i = 0; i < 2; i++) {
@@ -1710,8 +2452,10 @@ static void veth_del_k(lr_ndev_t *d, uint32_t seq, uint32_t pid) {
     if (!x) continue;
     lr_ncfg_t *c = nc_find(x->ns);
     dev_addrs_gone(c, x->index);
+    dev_addrs6_gone(c, x->index);
     if (c) {
       rt_flush_dev(c, x->index, 1);
+      rt6_flush_dev(c, x->index, 1);
       ev_dev(c, 17, x, 0xffffffffu, i ? 0 : seq, i ? 0 : pid);
     }
   }
@@ -1720,6 +2464,8 @@ static void veth_del_k(lr_ndev_t *d, uint32_t seq, uint32_t pid) {
       dev_unlink(two[i]);
       free(two[i]);
     }
+  for (int i = 0; i < 2; i++)
+    if (old_br[i]) bridge_carrier_notify(old_br_ns[i], old_br[i], old_brc[i]);
 }
 long lr_netcfg_link_del(lr_nsobj_t *ns, int index, uint32_t seq, uint32_t pid) {
   if (index == 1) return -EOPNOTSUPP;
@@ -1734,25 +2480,38 @@ long lr_netcfg_link_set(lr_nsobj_t *ns, int index, const lr_nlinkset_t *how, uin
   lr_ncfg_t *c = nc_get(ns);
   lr_ndev_t *d = index == 1 ? NULL : dev_by_idx(ns, index);
   long e = !c ? -ENOMEM : (index != 1 && !d) ? -ENODEV : 0;
-  if (!e && index == 1 && (how->name || how->hw || how->move || (how->mtu && how->mtu != 65536))) e = how->move ? -EINVAL : -EOPNOTSUPP; /* lo 挪不走（NETIF_F_NETNS_LOCAL） */
+  if (!e && index == 1 && (how->name || how->hw || how->move || how->has_master || (how->mtu && how->mtu != 65536)))
+    e = how->move ? -EINVAL : -EOPNOTSUPP;
   if (!e && d && how->mtu && (how->mtu < 68 || how->mtu > 65535)) e = -EINVAL;
+  if (!e && d && how->has_master && how->master != 0) {
+    lr_ndev_t *br = dev_by_idx(ns, how->master);
+    if (!br) e = -ENODEV;
+    else if (br == d || br->kind != LR_IFK_BRIDGE) e = -EINVAL;
+  }
   char nn[16] = "";
   if (!e && d && how->name && strcmp(how->name, d->name)) {
     if (d->up) e = -EBUSY;
     else e = name_take(c, how->name, nn);
   }
   if (!e && how->move && !how->to) e = -EPERM;
-  if (!e && how->move && how->to != ns) { /* 挪的跟别的改的不一起做（内核先挪：do_setlink 里 IFLA_NET_NS_* 最先办） */
+  if (!e && how->move && how->to != ns) {
     lr_ncfg_t *tc = nc_get(how->to);
     if (!tc) e = -ENOMEM;
     char tn[16];
     if (!e) e = name_take(tc, nn[0] ? nn : d->name, tn);
     if (!e) {
+      const int old_br = d->master;
+      const int old_brc = old_br ? dev_carrier(ns, old_br) : 0;
+      const lr_nsobj_t *old_ns = ns;
+      d->master = 0;
       link_up_k(c, index, 0, seq, pid);
       dev_addrs_gone(c, index);
+      dev_addrs6_gone(c, index);
       rt_flush_dev(c, index, 1);
+      rt6_flush_dev(c, index, 1);
       ev_dev(c, 17, d, 0xffffffffu, 0, 0);
-      const int ni = idx_take(tc, d->index); /* 那边这个号空着就照旧用（先挑号、再挪 —— 不然撞上它自己） */
+      if (old_br) bridge_carrier_notify(old_ns, old_br, old_brc);
+      const int ni = idx_take(tc, d->index);
       d->ns = how->to;
       memcpy(d->name, tn, 16);
       d->index = ni;
@@ -1762,16 +2521,27 @@ long lr_netcfg_link_set(lr_nsobj_t *ns, int index, const lr_nlinkset_t *how, uin
   }
   if (!e && d) {
     int changed = 0;
+    int old_br = 0, old_brc = 0, new_br = 0, new_brc = 0;
     if (nn[0] && !how->move) memcpy(d->name, nn, 16), changed = 1;
     if (how->mtu && how->mtu != d->mtu) d->mtu = how->mtu, changed = 1;
     if (how->hw && memcmp(how->hw, d->hw, 6)) memcpy(d->hw, how->hw, 6), changed = 1;
+    if (how->has_master && how->master != d->master) {
+      old_br = d->master;
+      old_brc = old_br ? dev_carrier(ns, old_br) : 0;
+      new_br = how->master;
+      new_brc = new_br ? dev_carrier(ns, new_br) : 0;
+      d->master = new_br;
+      changed = 1;
+    }
     if (changed) ev_link(c, 16, index, 0, seq, pid);
+    if (old_br) bridge_carrier_notify(ns, old_br, old_brc);
+    if (new_br) bridge_carrier_notify(ns, new_br, new_brc);
   }
   if (!e && how->up >= 0) link_up_k(c, index, how->up, seq, pid);
   pthread_mutex_unlock(&g_ncfg);
   return e;
 }
-/* 命名空间没了（userns.c 的 lr_nsobj_net_gone）：里面的 veth 连同对面一起删（对面那边照常有事件），这一份放掉 */
+/* Clean up all devices and queued events when a network namespace is destroyed. */
 static void nc_gone(lr_nsobj_t *ns) {
   pthread_mutex_lock(&g_ncfg);
   lr_ncfg_t *c = nc_find(ns);
@@ -1782,9 +2552,9 @@ static void nc_gone(lr_nsobj_t *ns) {
       continue;
     }
     veth_del_k(d, 0, 0);
-    d = g_ndevs; /* 表变了：从头再看 */
+    d = g_ndevs;
   }
-  for (lr_nevq_t **pp = &g_evh; *pp;) /* 还没送出去的、发给它的扔掉 */
+  for (lr_nevq_t **pp = &g_evh; *pp;)
     if ((*pp)->ev.ns == ns) {
       lr_nevq_t *q = *pp;
       *pp = q->next;
@@ -1803,12 +2573,68 @@ static void nc_gone(lr_nsobj_t *ns) {
       *pp = c->next;
       free(c->a);
       free(c->r);
+      free(c->a6);
+      free(c->r6);
       free(c);
       break;
     }
   pthread_mutex_unlock(&g_ncfg);
 }
-/* 走路由出去（v4、不是 127 的那些）：回 0 = 送得到（*tns 收的那个命名空间、*src 来源地址），LR_ND_SINK / LR_ND_SILENT = 包丢了，负数 = 错 */
+static int nc_bridge_fwd4(lr_ndev_t *br, lr_ndev_t *skip_port, uint32_t dst, uint32_t src, int tcp,
+                          const lr_nsobj_t **tns) {
+  if (!br || br->kind != LR_IFK_BRIDGE || !br->up) return 0;
+  lr_ncfg_t *bc = nc_find(br->ns);
+  if (skip_port && bc && nc_local(bc, dst)) {
+    const lr_nroute_t *back = rt_find(bc, src);
+    if (back && back->type == 1 && back->oif == br->index) {
+      *tns = br->ns;
+      dev_count(br, tcp ? 2 : 1, tcp ? 1 : 0);
+      return 1;
+    }
+  }
+  for (lr_ndev_t *q = g_ndevs; q; q = q->next) {
+    if (q == skip_port || q->ns != br->ns || q->master != br->index || q->kind != LR_IFK_VETH || !q->up) continue;
+    lr_ndev_t *qp = q->peer;
+    lr_ncfg_t *qc = qp && qp->up ? nc_find(qp->ns) : NULL;
+    if (!qc || !nc_local(qc, dst)) continue;
+    const lr_nroute_t *back = rt_find(qc, src);
+    if (!back || back->type != 1 || back->oif != qp->index) continue;
+    *tns = qp->ns;
+    dev_count(br, tcp ? 1 : 0, tcp ? 2 : 1);
+    dev_count(q, tcp ? 1 : 0, tcp ? 2 : 1);
+    dev_count(qp, tcp ? 2 : 1, tcp ? 1 : 0);
+    return 1;
+  }
+  return 0;
+}
+static int nc_bridge_fwd6(lr_ndev_t *br, lr_ndev_t *skip_port, const uint8_t dst[16], const uint8_t src[16], int tcp,
+                          const lr_nsobj_t **tns) {
+  if (!br || br->kind != LR_IFK_BRIDGE || !br->up) return 0;
+  lr_ncfg_t *bc = nc_find(br->ns);
+  if (skip_port && bc && nc_local6(bc, dst)) {
+    const lr_nroute6_t *back = rt6_find(bc, src);
+    if (back && back->type == 1 && back->oif == br->index) {
+      *tns = br->ns;
+      dev_count(br, tcp ? 2 : 1, tcp ? 1 : 0);
+      return 1;
+    }
+  }
+  for (lr_ndev_t *q = g_ndevs; q; q = q->next) {
+    if (q == skip_port || q->ns != br->ns || q->master != br->index || q->kind != LR_IFK_VETH || !q->up) continue;
+    lr_ndev_t *qp = q->peer;
+    lr_ncfg_t *qc = qp && qp->up ? nc_find(qp->ns) : NULL;
+    if (!qc || !nc_local6(qc, dst)) continue;
+    const lr_nroute6_t *back = rt6_find(qc, src);
+    if (!back || back->type != 1 || back->oif != qp->index) continue;
+    *tns = qp->ns;
+    dev_count(br, tcp ? 1 : 0, tcp ? 2 : 1);
+    dev_count(q, tcp ? 1 : 0, tcp ? 2 : 1);
+    dev_count(qp, tcp ? 2 : 1, tcp ? 1 : 0);
+    return 1;
+  }
+  return 0;
+}
+/* Route non-loopback IPv4 traffic across lo, dummy, veth, and bridge devices. */
 static long nc_route_out(const lr_nsobj_t *ns, int proto, uint32_t dst, const lr_nsobj_t **tns, uint32_t *src) {
   const int lost = proto == LR_NP_TCP ? LR_ND_SINK : LR_ND_SILENT, tcp = proto == LR_NP_TCP;
   pthread_mutex_lock(&g_ncfg);
@@ -1818,28 +2644,125 @@ static long nc_route_out(const lr_nsobj_t *ns, int proto, uint32_t dst, const lr
   if (!e && r.type == 3) e = tcp ? -ENETUNREACH : lost;
   if (!e) {
     *src = r.prefsrc;
-    if (r.type == 2) { /* 本机的：走 lo */
+    if (r.type == 2) {
       *tns = ns;
       if (dev_up(ns, 1)) lo_count(c, tcp ? 3 : 1);
       else e = lost;
-    } else if (r.oif == 1) { /* 从 lo 出去、又不是本机的：回不来 */
+    } else if (r.oif == 1) {
       lo_count(c, 1);
       e = lost;
     } else {
       lr_ndev_t *d = dev_by_idx(ns, r.oif);
-      lr_ndev_t *p = d ? d->peer : NULL;
-      lr_ncfg_t *pc = p ? nc_find(p->ns) : NULL;
-      if (!d || !d->up || !p || !p->up || !pc || !nc_local(pc, dst)) {
+      if (!d || !d->up) {
         if (d) dev_count(d, 0, 1);
         e = lost;
+      } else if (d->kind == LR_IFK_DUMMY) {
+        dev_count(d, 0, 1);
+        e = lost;
+      } else if (d->kind == LR_IFK_BRIDGE) {
+        if (!nc_bridge_fwd4(d, NULL, dst, r.prefsrc, tcp, tns)) {
+          dev_count(d, 0, 1);
+          e = lost;
+        }
       } else {
-        const lr_nroute_t *back = rt_find(pc, r.prefsrc);
-        if (!back || back->type != 1 || back->oif != p->index) { /* 对面回不来（没有到这一头来源地址的路由） */
-          dev_count(d, 0, 1), dev_count(p, 1, 0);
+        lr_ndev_t *p = d->peer;
+        lr_ncfg_t *pc = p ? nc_find(p->ns) : NULL;
+        if (!p || !p->up || !pc) {
+          dev_count(d, 0, 1);
+          e = lost;
+        } else if (p->master) {
+          lr_ndev_t *br = dev_by_idx(p->ns, p->master);
+          if (nc_bridge_fwd4(br, p, dst, r.prefsrc, tcp, tns)) {
+            dev_count(d, tcp ? 1 : 0, tcp ? 2 : 1);
+            dev_count(p, tcp ? 2 : 1, tcp ? 1 : 0);
+          } else {
+            dev_count(d, 0, 1);
+            dev_count(p, 1, 0);
+            e = lost;
+          }
+        } else if (!nc_local(pc, dst)) {
+          dev_count(d, 0, 1);
           e = lost;
         } else {
-          *tns = p->ns;
-          dev_count(d, tcp ? 1 : 0, tcp ? 2 : 1), dev_count(p, tcp ? 2 : 1, tcp ? 1 : 0);
+          const lr_nroute_t *back = rt_find(pc, r.prefsrc);
+          if (!back || back->type != 1 || back->oif != p->index) {
+            dev_count(d, 0, 1), dev_count(p, 1, 0);
+            e = lost;
+          } else {
+            *tns = p->ns;
+            dev_count(d, tcp ? 1 : 0, tcp ? 2 : 1), dev_count(p, tcp ? 2 : 1, tcp ? 1 : 0);
+          }
+        }
+      }
+    }
+  }
+  pthread_mutex_unlock(&g_ncfg);
+  return e;
+}
+/* Route non-loopback IPv6 traffic across lo, dummy, veth, and bridge devices. */
+static long nc_route6_out(const lr_nsobj_t *ns, int proto, const uint8_t dst[16], const lr_nsobj_t **tns, uint8_t src[16],
+                          int *has_src) {
+  const int lost = proto == LR_NP_TCP ? LR_ND_SINK : LR_ND_SILENT, tcp = proto == LR_NP_TCP;
+  *has_src = 0;
+  memset(src, 0, 16);
+  pthread_mutex_lock(&g_ncfg);
+  lr_ncfg_t *c = nc_find(ns);
+  lr_nroute6_t r;
+  long e = nc_lookup6(c, dst, &r);
+  if (!e && r.type == 3) e = tcp ? -ENETUNREACH : lost;
+  if (!e) {
+    if (r.has_prefsrc) {
+      memcpy(src, r.prefsrc, 16);
+      *has_src = 1;
+    }
+    if (r.type == 2) {
+      *tns = ns;
+      if (dev_up(ns, 1)) lo_count(c, tcp ? 3 : 1);
+      else e = lost;
+    } else if (r.oif == 1) {
+      lo_count(c, 1);
+      e = lost;
+    } else {
+      lr_ndev_t *d = dev_by_idx(ns, r.oif);
+      if (!d || !d->up) {
+        if (d) dev_count(d, 0, 1);
+        e = lost;
+      } else if (d->kind == LR_IFK_DUMMY) {
+        dev_count(d, 0, 1);
+        e = lost;
+      } else if (d->kind == LR_IFK_BRIDGE) {
+        if (!nc_bridge_fwd6(d, NULL, dst, src, tcp, tns)) {
+          dev_count(d, 0, 1);
+          e = lost;
+        }
+      } else {
+        lr_ndev_t *p = d->peer;
+        lr_ncfg_t *pc = p ? nc_find(p->ns) : NULL;
+        if (!p || !p->up || !pc) {
+          dev_count(d, 0, 1);
+          e = lost;
+        } else if (p->master) {
+          lr_ndev_t *br = dev_by_idx(p->ns, p->master);
+          if (nc_bridge_fwd6(br, p, dst, src, tcp, tns)) {
+            dev_count(d, tcp ? 1 : 0, tcp ? 2 : 1);
+            dev_count(p, tcp ? 2 : 1, tcp ? 1 : 0);
+          } else {
+            dev_count(d, 0, 1);
+            dev_count(p, 1, 0);
+            e = lost;
+          }
+        } else if (!nc_local6(pc, dst)) {
+          dev_count(d, 0, 1);
+          e = lost;
+        } else {
+          const lr_nroute6_t *back = rt6_find(pc, src);
+          if (!back || back->type != 1 || back->oif != p->index) {
+            dev_count(d, 0, 1), dev_count(p, 1, 0);
+            e = lost;
+          } else {
+            *tns = p->ns;
+            dev_count(d, tcp ? 1 : 0, tcp ? 2 : 1), dev_count(p, tcp ? 2 : 1, tcp ? 1 : 0);
+          }
         }
       }
     }
@@ -1856,6 +2779,12 @@ static void nc_lo_count(const lr_nsobj_t *ns, int proto) {
 static int nc_is_local(const lr_nsobj_t *ns, uint32_t a) {
   pthread_mutex_lock(&g_ncfg);
   const int r = nc_local(nc_find(ns), a);
+  pthread_mutex_unlock(&g_ncfg);
+  return r;
+}
+static int nc_is_local6(const lr_nsobj_t *ns, const uint8_t a[16]) {
+  pthread_mutex_lock(&g_ncfg);
+  const int r = nc_local6(nc_find(ns), a);
   pthread_mutex_unlock(&g_ncfg);
   return r;
 }
@@ -1877,7 +2806,9 @@ typedef struct lr_nport {
   uint32_t uid;
   uint8_t dlen;  /* 连出去的：客体给 connect 的那个地址（Linux 的 sockaddr，原样） */
   uint8_t dsa[28];
-  uint32_t src4; /* 「任意」绑着的：最近一次照路由挑的来源地址（走 veth 到了别的命名空间，那边报对面的地址用它；0 = 没挑过） */
+  uint32_t src4; /* Last routed IPv4 source address (0 if unset). */
+  uint8_t src6[16];
+  uint8_t src_fam; /* 4, 6, or 0 if unset. */
 } lr_nport_t;
 static pthread_mutex_t g_nport = PTHREAD_MUTEX_INITIALIZER;
 static lr_nport_t *g_nports;
@@ -1907,19 +2838,36 @@ static lr_nport_t *np_by_h_any(const lr_nsobj_t *ns, int proto, uint16_t hport, 
   *other = z != NULL;
   return z;
 }
-void lr_netns_port_src(uintptr_t key, uint32_t src, int fix) {
-  if (!src || !key) return;
+void lr_netns_port_src6(uintptr_t key, int fam, const uint8_t src[16], int fix) {
+  if (!key || (fam != 4 && fam != 6) || !src) return;
+  if (fam == 4 && !src[0] && !src[1] && !src[2] && !src[3]) return;
+  if (fam == 6 && v6_zero(src)) return;
   pthread_mutex_lock(&g_nport);
   for (lr_nport_t *p = g_nports; p; p = p->next) {
     if (p->key != key) continue;
-    p->src4 = src;
-    if (fix && p->any) { /* connect 把「任意」定成了来源地址（内核 inet_rcv_saddr） */
-      p->any = 0, p->fam = 4;
+    p->src_fam = (uint8_t)fam;
+    if (fam == 4) {
+      p->src4 = rd32be(src);
+      memset(p->src6, 0, 16);
+      memcpy(p->src6, src, 4);
+    } else {
+      p->src4 = 0;
+      memcpy(p->src6, src, 16);
+    }
+    if (fix && p->any) {
+      p->any = 0;
+      p->fam = (uint8_t)fam;
       memset(p->ga, 0, 16);
-      wr32be(p->ga, src);
+      memcpy(p->ga, src, fam == 4 ? 4 : 16);
     }
   }
   pthread_mutex_unlock(&g_nport);
+}
+void lr_netns_port_src(uintptr_t key, uint32_t src, int fix) {
+  if (!src || !key) return;
+  uint8_t s4[16] = {0};
+  wr32be(s4, src);
+  lr_netns_port_src6(key, 4, s4, fix);
 }
 /* 客体的地址 → 记法。sa 是 NULL（自动绑的、老接口）：v6 的「任意」（跟什么都算重叠） */
 static void na_of(const uint8_t *sa, size_t len, int dual, uint8_t *fam, uint8_t *any, uint8_t a[16]) {
@@ -1973,7 +2921,12 @@ long lr_netns_bind_prep_r(const lr_nsobj_t *ns, int proto, uint8_t *sa, size_t l
   *share = 0;
   int k = lr_netns_addr_kind(sa, len);
   if (k == LR_NA_NONE) return 0; /* 不是 v4 / v6：平台照原样办 */
-  if (k == LR_NA_OTHER && !(lr_netns_sa_v4(sa, len) && nc_is_local(ns, rd32be(sa_fam(sa, len) == 2 ? sa + 4 : sa + 20)))) return -EADDRNOTAVAIL; /* 加上的地址 */
+  if (k == LR_NA_OTHER) {
+    const int is_loc = lr_netns_sa_v4(sa, len)
+                           ? nc_is_local(ns, rd32be(sa_fam(sa, len) == 2 ? sa + 4 : sa + 20))
+                           : (sa_fam(sa, len) == 10 && nc_is_local6(ns, sa + 8));
+    if (!is_loc) return -EADDRNOTAVAIL;
+  }
   if (k == LR_NA_LOOP && sa_fam(sa, len) == 10 && !is_mapped(sa + 8) && !(__atomic_load_n(&ns->nlo, __ATOMIC_ACQUIRE) & LR_NLO_UP)) return -EADDRNOTAVAIL;
   *gport = lr_netns_sa_port(sa);
   *any = k == LR_NA_ANY;
@@ -2162,21 +3115,44 @@ int lr_netns_local_fix(const lr_nsobj_t *ns, int proto, uint8_t *sa, size_t len,
   pthread_mutex_unlock(&g_nport);
   return done;
 }
-long lr_netns_dest(const lr_nsobj_t *ns, int proto, uint8_t *sa, size_t len, uint16_t *gport) { return lr_netns_dest_src(ns, proto, sa, len, gport, NULL); }
+long lr_netns_dest(const lr_nsobj_t *ns, int proto, uint8_t *sa, size_t len, uint16_t *gport) {
+  return lr_netns_dest_src6(ns, proto, sa, len, gport, NULL, NULL);
+}
 long lr_netns_dest_src(const lr_nsobj_t *ns, int proto, uint8_t *sa, size_t len, uint16_t *gport, uint32_t *src) {
-  if (src) *src = 0;
+  int sf = 0;
+  uint8_t s[16];
+  const long r = lr_netns_dest_src6(ns, proto, sa, len, gport, &sf, s);
+  if (src) *src = sf == 4 ? rd32be(s) : 0;
+  return r;
+}
+long lr_netns_dest_src6(const lr_nsobj_t *ns, int proto, uint8_t *sa, size_t len, uint16_t *gport, int *src_fam, uint8_t src[16]) {
+  if (src_fam) *src_fam = 0;
+  if (src) memset(src, 0, 16);
   int k = lr_netns_addr_kind(sa, len);
   if (k == LR_NA_NONE) return 0;
-  const lr_nsobj_t *tns = ns; /* 在哪个命名空间的端口表里找收的那个（走 veth 的是对面那个） */
+  const lr_nsobj_t *tns = ns;
   uint8_t fam, an, a[16];
-  if (k == LR_NA_OTHER) { /* 不是 127.x：照路由走（v6 只有 ::1） */
-    if (!lr_netns_sa_v4(sa, len)) return -ENETUNREACH;
+  if (k == LR_NA_OTHER) {
     *gport = lr_netns_sa_port(sa);
     if (proto != LR_NP_TCP && !*gport) return -EINVAL;
     na_of(sa, len, 1, &fam, &an, a);
-    uint32_t s4 = 0;
-    const long rr = nc_route_out(ns, proto, rd32be(a), &tns, &s4);
-    if (src) *src = s4;
+    long rr;
+    if (lr_netns_sa_v4(sa, len)) {
+      uint32_t s4 = 0;
+      rr = nc_route_out(ns, proto, rd32be(a), &tns, &s4);
+      if (s4 && src_fam && src) {
+        *src_fam = 4;
+        wr32be(src, s4);
+      }
+    } else {
+      uint8_t s6[16];
+      int has_s6 = 0;
+      rr = nc_route6_out(ns, proto, a, &tns, s6, &has_s6);
+      if (has_s6 && src_fam && src) {
+        *src_fam = 6;
+        memcpy(src, s6, 16);
+      }
+    }
     if (rr < 0) return rr;
     sa_set_loop(sa, len);
     if (rr > 0) {
@@ -2249,8 +3225,9 @@ void lr_netns_sa_back(const lr_nsobj_t *ns, int proto, uint8_t *sa, size_t len) 
   const lr_nport_t *p = np_by_h_any(ns, proto, h, &other);
   if (p) {
     lr_netns_sa_set_port(sa, p->gport);
-    if (!p->any) sa_put_addr(sa, len, p->fam, p->ga); /* 绑的是 127.0.0.2 那种：报客体绑的那个（宿主上是 127.0.0.1） */
-    else if (other && p->src4) { /* 别的命名空间里「任意」绑着的、走 veth 过来的：报它发的时候挑的来源地址 */
+    if (!p->any) sa_put_addr(sa, len, p->fam, p->ga);
+    else if (other && p->src_fam) sa_put_addr(sa, len, p->src_fam, p->src6);
+    else if (other && p->src4) {
       uint8_t s4[4];
       wr32be(s4, p->src4);
       sa_put_addr(sa, len, 4, s4);
@@ -2553,6 +3530,77 @@ long lr_perm(const lr_creds_t *c, const lr_owner_t *owner, uint32_t mode, int ma
   }
   if (mask == LR_MAY_READ && capable_wrt(c, &o, LR_CAP_DAC_READ_SEARCH)) return 0;
   if ((!(mask & LR_MAY_EXEC) || (mode & 0111)) && capable_wrt(c, &o, LR_CAP_DAC_OVERRIDE)) return 0;
+  return -EACCES;
+}
+
+long lr_perm_acl(const lr_creds_t *c, const lr_owner_t *owner, uint32_t mode,
+                 const void *acl_raw, size_t acl_len, int mask) {
+  if (!acl_raw || acl_len < 4 || ((acl_len - 4) % 8 != 0)) {
+    return lr_perm(c, owner, mode, mask);
+  }
+  const unsigned char *b = acl_raw;
+  if (le32(b) != LR_ACL_XATTR_VERSION) return lr_perm(c, owner, mode, mask);
+  const size_t n = (acl_len - 4) / 8;
+  if (n < 3 || n > LR_ACL_MAX_ENTRIES) return lr_perm(c, owner, mode, mask);
+
+  const lr_owner_t o = own_or_root(owner);
+  const uint32_t req = (uint32_t)(mask & 7);
+  uint32_t mask_perm = 7u, uobj = 0, gobj = 0, other = 0;
+  int has_mask = 0, any_x = (mode & 0111u) != 0;
+
+  for (size_t i = 0; i < n; i++) {
+    const unsigned char *e = b + 4 + i * 8;
+    const uint16_t tag = le16(e);
+    const uint16_t perm = le16(e + 2) & 7u;
+    if (tag == LR_ACL_MASK) { mask_perm = perm; has_mask = 1; }
+    else if (tag == LR_ACL_USER_OBJ) uobj = perm;
+    else if (tag == LR_ACL_GROUP_OBJ) gobj = perm;
+    else if (tag == LR_ACL_OTHER) other = perm;
+    if (perm & 1u) any_x = 1;
+  }
+
+  int granted = 0;
+  if (o.uid == c->uid.fs) {
+    granted = (req & ~uobj) == 0;
+  } else {
+    int matched_user = 0;
+    for (size_t i = 0; i < n; i++) {
+      const unsigned char *e = b + 4 + i * 8;
+      if (le16(e) == LR_ACL_USER && le32(e + 4) == c->uid.fs) {
+        const uint32_t eff = (uint32_t)(le16(e + 2) & 7u) & (has_mask ? mask_perm : 7u);
+        granted = (req & ~eff) == 0;
+        matched_user = 1;
+        break;
+      }
+    }
+    if (!matched_user) {
+      int matched_grp = 0;
+      if (in_group(c, o.gid)) {
+        matched_grp = 1;
+        const uint32_t eff = gobj & (has_mask ? mask_perm : 7u);
+        if ((req & ~eff) == 0) granted = 1;
+      }
+      for (size_t i = 0; !granted && i < n; i++) {
+        const unsigned char *e = b + 4 + i * 8;
+        if (le16(e) == LR_ACL_GROUP && in_group(c, le32(e + 4))) {
+          matched_grp = 1;
+          const uint32_t eff = (uint32_t)(le16(e + 2) & 7u) & (has_mask ? mask_perm : 7u);
+          if ((req & ~eff) == 0) granted = 1;
+        }
+      }
+      if (!matched_grp) {
+        granted = (req & ~other) == 0;
+      }
+    }
+  }
+  if (granted) return 0;
+
+  if ((mode & 0170000) == 0040000) {
+    if (!(req & LR_MAY_WRITE) && capable_wrt(c, &o, LR_CAP_DAC_READ_SEARCH)) return 0;
+    return capable_wrt(c, &o, LR_CAP_DAC_OVERRIDE) ? 0 : -EACCES;
+  }
+  if (req == LR_MAY_READ && capable_wrt(c, &o, LR_CAP_DAC_READ_SEARCH)) return 0;
+  if ((!(req & LR_MAY_EXEC) || any_x) && capable_wrt(c, &o, LR_CAP_DAC_OVERRIDE)) return 0;
   return -EACCES;
 }
 

@@ -26,6 +26,7 @@ typedef struct {
   size_t guest_len;
   int no_deref;      /* -b host:guest! 的 !：绑定端点不解 guest 端的符号链接 */
   const void *pidview; /* pid 命名空间里挂的 proc：那一层（lr_nsobj_t）—— 下面的 /<号>、/<号>/task/<号> 照那一层翻；NULL = 不翻 */
+  int readonly;        /* non-zero for read-only bind mounts (:ro) */
 } lr_binding_t;
 
 /* pidview 那种绑定的号怎么翻（pidns.c 设；没设就不翻）：v2h 找不到回 0（落到宿主上没有的 /proc/0 → ENOENT）、h2v 看不见回 0 */

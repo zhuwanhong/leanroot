@@ -19,6 +19,8 @@
 #include "arch.h"
 #include "cli_internal.h"
 #include "env.h"
+#include "gptrace.h"
+#include "ipcd.h"
 #include "ptrace.h"
 #include "seccomp.h"
 #include "sysvipc.h"
@@ -27,6 +29,7 @@
 #include "netns.h"
 #include "peercred.h"
 #include "pidns.h"
+#include "qemu.h"
 
 extern char **environ;
 
@@ -37,10 +40,16 @@ extern char **environ;
 /* ── 停止信号（0002 的行为）的辅助 ─────────────────────────────────── */
 
 static volatile sig_atomic_t alarm_fired;
+static volatile sig_atomic_t sigio_fired;
 
 static void on_alarm(int s) {
   (void)s;
   alarm_fired = 1;
+}
+
+static void on_sigio(int s) {
+  (void)s;
+  sigio_fired = 1;
 }
 
 static void arm_timer(lr_tracer_t *t, int on) {
@@ -98,7 +107,12 @@ static int is_group_stop_sig(int sig) {
 static inline void tracee_resume(lr_tracer_t *t, lr_tracee_t *e, pid_t pid, int sig) {
   int in_syscall = e ? e->in_syscall : 0;
   /* trace_all：这个线程组手上有带着写开的 /proc/<pid>/uid_map 那几个（syscalls.c）—— seccomp 加速下也每条都停 */
-  int req = (t->seccomp_on && !in_syscall && !(e && (e->trace_all || e->sys_stop_next))) ? PTRACE_CONT : PTRACE_SYSCALL;
+  int req = PTRACE_CONT;
+  if (e && lr_gptrace_wants_singlestep(e) && !in_syscall && !e->in_loader && !e->prelude)
+    req = PTRACE_SINGLESTEP;
+  else if (!t->seccomp_on || in_syscall ||
+           (e && (e->trace_all || e->sys_stop_next || lr_gptrace_wants_syscall(e))))
+    req = PTRACE_SYSCALL;
   lr_invalidate_read_cache();
   ptrace(req, pid, NULL, (void *)(long)sig);
 }
@@ -441,6 +455,25 @@ int lr_tracer_init_with(lr_tracer_t *t, lr_cli_t *cli,
   snprintf(t->l2s.meta, mn, "%s/.l2s-meta", t->tmp_dir);
   const char *v = lr_getenv("LEANROOT_VERBOSE", "PROOT_VERBOSE");
   t->verbose = cli->verbose >= 0 ? cli->verbose : v ? atoi(v) : 0;
+  const char *qs = (cli->qemu && cli->qemu[0]) ? cli->qemu : lr_getenv("LEANROOT_QEMU", "PROOT_QEMU");
+  if (qs && qs[0]) {
+    int qrc = lr_qemu_parse(qs, &t->qemu_argv, &t->qemu_argc, &t->qemu_host);
+    if (qrc != 0) {
+      fprintf(stderr, "leanroot error: emulator \"%s\": %s\n", qs, strerror(-qrc));
+      return -1;
+    }
+    t->qemu_is_qemu = lr_qemu_is_qemu_binary(t->qemu_host);
+    t->qemu_interp = lr_host_elf_interp(t->qemu_host);
+  }
+  const char *is = (cli->ipc_socket && cli->ipc_socket[0]) ? cli->ipc_socket : lr_getenv("LEANROOT_IPC_SOCKET", NULL);
+  if (is && is[0]) {
+    int ierr = 0;
+    t->ipcd = lr_ipcd_connect(is, &ierr);
+    if (!t->ipcd) {
+      fprintf(stderr, "leanroot error: ipc-socket \"%s\": %s\n", is, strerror(ierr ? ierr : EIO));
+      return -1;
+    }
+  }
   if (!t->loader_path || !t->tmp_dir || !t->l2s_dir) return -1;
   if (t->loader_path[0]) comm_init(t);
 
@@ -480,6 +513,9 @@ int lr_tracer_init_with(lr_tracer_t *t, lr_cli_t *cli,
 #elif defined(__x86_64__)
     "/lib/ld-musl-x86_64.so.1",
     "/lib64/ld-linux-x86-64.so.2",
+#elif defined(__riscv) && (__riscv_xlen == 64)
+    "/lib/ld-musl-riscv64.so.1",
+    "/lib/ld-linux-riscv64-lp64d.so.1",
 #endif
     NULL
   };
@@ -523,8 +559,11 @@ void lr_tracer_free(lr_tracer_t *t) {
     lr_sysvipc_gone(t, t->tracees.head);
     lr_tracee_del(&t->tracees, t->tracees.head->pid);
   }
+  lr_gptrace_free_all();
   lr_sysvipc_free(t);
   lr_sysvshm_free(t); /* 段背后的文件、那个目录（tmp_dir 下面）：在放掉 tmp_dir 之前 */
+  lr_ipcd_close(t->ipcd);
+  t->ipcd = NULL;
   lr_fsroot_unref(t->fs0);
   lr_syscalls_free(t);  /* 留着的命名空间（setns 用的）：先放，它们的 tmpfs 跟着删 */
   lr_mnt_free(&t->mnt); /* 还挂着的 tmpfs：连目录一起删 */
@@ -537,17 +576,43 @@ void lr_tracer_free(lr_tracer_t *t) {
   for (size_t i = 0; i < t->nconf; i++) free(t->conf_env[i]);
   free(t->default_guest_interp);
   free(t->default_host_interp);
+  free(t->qemu_host);
+  lr_qemu_free_argv(t->qemu_argv, t->qemu_argc);
+  t->qemu_argv = NULL;
+  t->qemu_argc = 0;
+  free(t->qemu_interp);
 }
 
 /* 给 loader 的配置 env（首启时和 execve 改写时同一份写法） */
-static char **loader_env(lr_tracer_t *t) {
+static char **loader_env(lr_tracer_t *t, const char *interp_override) {
   size_t ne = 0;
   for (char **p = environ; p && *p; p++) ne++;
-  char **env = calloc(ne + t->nconf + 3, sizeof(char *));
+  char **env = calloc(ne + t->nconf + 4, sizeof(char *));
   if (!env) return NULL;
   size_t k = 0;
   for (char **p = environ; p && *p; p++) env[k++] = *p;
-  for (size_t i = 0; i < t->nconf; i++) env[k++] = t->conf_env[i];
+  int replaced_interp = 0;
+  for (size_t i = 0; i < t->nconf; i++) {
+    if (interp_override && strncmp(t->conf_env[i], "_LEANROOT_INTERP=", 17) == 0) {
+      size_t il = strlen(interp_override) + 20;
+      char *ov = malloc(il);
+      if (ov) {
+        snprintf(ov, il, "_LEANROOT_INTERP=%s", interp_override);
+        env[k++] = ov;
+        replaced_interp = 1;
+        continue;
+      }
+    }
+    env[k++] = t->conf_env[i];
+  }
+  if (interp_override && !replaced_interp) {
+    size_t il = strlen(interp_override) + 20;
+    char *ov = malloc(il);
+    if (ov) {
+      snprintf(ov, il, "_LEANROOT_INTERP=%s", interp_override);
+      env[k++] = ov;
+    }
+  }
   /* 首启也给 loader 那两样（之后每次 execve 是 syscalls.c 的 do_execve 给）：执行路径、假身份。这两个字符串跟 tracer 一样长寿，不放 */
   static char ids[96];
   if (t->cli->fake_root) {
@@ -681,21 +746,33 @@ int lr_tracer_run(lr_tracer_t *t) {
     return brc == -ENOENT ? 127 : 126;
   }
 
-  /* 首启 argv：[guest argv0, loader, <程序宿主路径>, <guest 参数…>, NULL]（#! 时 argv0 和参数之间是 bf.argv 的其余几样，跟 do_execve 一样）
-     argv[0] 用 guest argv0 —— /proc/pid/cmdline[0] 由此而来；
-     程序路径由 tracer 先 resolve —— loader 拿到手的就是宿主路径，省一份翻译。 */
+  /* Dispatch native ELFs directly, or foreign ELFs through the configured user-mode emulator. */
   const size_t nextra = bf.argv ? bf.argc - 1 : 0;
-  size_t n = t->cli->ncmd + nextra + 3; /* +1 给 NULL 终止符 */
+  char *gargv0 = bf.argv ? bf.argv[0] : t->cli->cmd[0];
+  char *gprog = bf.guest ? bf.guest : t->cli->cmd[0];
+  size_t n = (bf.foreign_elf ? (t->qemu_argc + 2 + (t->qemu_is_qemu ? 2 : 0) + 1) : 3) +
+             nextra + (t->cli->ncmd > 1 ? t->cli->ncmd - 1 : 0) + 1;
   char **argv = calloc(n, sizeof(char *));
-  if (!argv) return 1;
+  if (!argv) { lr_binfmt_free(&bf); return 1; }
   size_t k = 0;
-  argv[k++] = bf.argv ? bf.argv[0] : t->cli->cmd[0];
-  argv[k++] = t->loader_path;
-  argv[k++] = bf.host;
+  if (bf.foreign_elf) {
+    argv[k++] = t->qemu_argv[0];
+    argv[k++] = t->loader_path;
+    argv[k++] = t->qemu_host;
+    for (size_t i = 1; i < t->qemu_argc; i++) argv[k++] = t->qemu_argv[i];
+    if (t->qemu_is_qemu) {
+      argv[k++] = (char *)"-0";
+      argv[k++] = gargv0;
+    }
+    argv[k++] = gprog;
+  } else {
+    argv[k++] = gargv0;
+    argv[k++] = t->loader_path;
+    argv[k++] = bf.host;
+  }
   for (size_t i = 0; i < nextra; i++) argv[k++] = bf.argv[i + 1];
   for (size_t i = 1; i < t->cli->ncmd; i++) argv[k++] = t->cli->cmd[i];
-  const size_t nargv = k; /* 不含结尾的 NULL；guest 眼里的 argv 是 argv[0] + argv[3..] */
-  char **env = loader_env(t);
+  char **env = loader_env(t, bf.foreign_elf ? t->qemu_interp : NULL);
 
   /* Seccomp accelerator: compile BPF before fork and install it in the child.
      Can be overridden via API (force_seccomp) or LEANROOT_SECCOMP=0 (PROOT_SECCOMP fallback). */
@@ -709,7 +786,7 @@ int lr_tracer_run(lr_tracer_t *t) {
     }
     /* Intercept outer netlink when host denies it, and always intercept NETLINK_SOCK_DIAG (mode 2). */
     const int nlsock = t->cli->fake_root && lr_nl_ok() ? (lr_nl_outer() ? 1 : 2) : 0;
-    if (use_sc) bpf = lr_seccomp_prog(&blen, t->cli->fake_root, t->cli->kernel_release != NULL, nlsock);
+    if (use_sc) bpf = lr_seccomp_prog(&blen, t->cli->fake_root, t->cli->kernel_release != NULL || t->ipcd != NULL, nlsock);
   }
   int report_fd = -1;
   pid_t child = spawn_child(t, argv, env, 0, bpf, blen, &report_fd);
@@ -768,16 +845,24 @@ int lr_tracer_run(lr_tracer_t *t) {
         main_e->cwd_guest = cw ? cw : strdup(t->cli->cwd);
       }
       main_e->guest_exe = strdup(bf.host); /* #! 脚本的是解释器（跟 do_execve 一样） */
-      /* 首启的 guest argv = loader 的 argv[0] + argv[3..]（不是脚本就是 cli 的整个 cmd） */
-      size_t cl = 0;
-      for (size_t i = 0; i < nargv; i++) if (i == 0 || i >= 3) cl += strlen(argv[i]) + 1;
+      /* Record original guest argv (excluding loader and emulator wrapper arguments). */
+      size_t cl = strlen(gargv0) + 1;
+      for (size_t i = 0; i < nextra; i++) cl += strlen(bf.argv[i + 1]) + 1;
+      for (size_t i = 1; i < t->cli->ncmd; i++) cl += strlen(t->cli->cmd[i]) + 1;
       char *gc = malloc(cl ? cl : 1);
       if (gc) {
         char *q = gc;
-        for (size_t i = 0; i < nargv; i++) {
-          if (i != 0 && i < 3) continue;
-          size_t l = strlen(argv[i]) + 1;
-          memcpy(q, argv[i], l);
+        size_t l = strlen(gargv0) + 1;
+        memcpy(q, gargv0, l);
+        q += l;
+        for (size_t i = 0; i < nextra; i++) {
+          l = strlen(bf.argv[i + 1]) + 1;
+          memcpy(q, bf.argv[i + 1], l);
+          q += l;
+        }
+        for (size_t i = 1; i < t->cli->ncmd; i++) {
+          l = strlen(t->cli->cmd[i]) + 1;
+          memcpy(q, t->cli->cmd[i], l);
           q += l;
         }
         if (q == gc) *q++ = '\0';
@@ -787,6 +872,10 @@ int lr_tracer_run(lr_tracer_t *t) {
     }
   }
   sigaction(SIGALRM, &(struct sigaction){ .sa_handler = on_alarm }, NULL);
+  if (t->ipcd) {
+    sigaction(SIGIO, &(struct sigaction){ .sa_handler = on_sigio }, NULL);
+    (void)lr_ipcd_set_async(t->ipcd, 1);
+  }
   /* 终止类信号 tracer 自己不吃(except fatal synchronous faults, which stay default)。
      App 的超时、停止都是 `kill(-组, SIGTERM)`，终端的 Ctrl+C / 挂断也落在这一组上 —— tracer 跟 guest 同组，
      不忽略的话它按默认动作先死：tracee 被内核放开、停在 signal-delivery-stop 里的那一下信号丢掉，
@@ -804,6 +893,13 @@ int lr_tracer_run(lr_tracer_t *t) {
   lr_netcfg_set_v6(lr_nl_host_v6()); /* lo 起落发不发 ::1 的事件 */
   while (lr_tracee_alive(&t->tracees)) {
     lr_rtnl_deliver(); /* 攒着的 rtnetlink 事件（命名空间没了带走的 veth 那些） */
+    if (t->ipcd) {
+      if (sigio_fired || alarm_fired || lr_sysvipc_remote_waiters(t) > 0) {
+        sigio_fired = 0;
+        lr_sysvipc_poll_remote(t);
+      }
+      arm_timer(t, held_count(t) > 0 || lr_sysvipc_remote_waiters(t) > 0);
+    }
     /* 定时器到了：给扣住的线程发一轮 LISTEN 探测 */
     if (alarm_fired) {
       alarm_fired = 0;
@@ -824,7 +920,7 @@ int lr_tracer_run(lr_tracer_t *t) {
               tracee_resume(t, q, q->pid, SIGCONT);
             }
           }
-          if (held_count(t) == 0) arm_timer(t, 0);
+          if (held_count(t) == 0 && lr_sysvipc_remote_waiters(t) == 0) arm_timer(t, 0);
           for (lr_tracee_t *q = t->tracees.head; q; q = q->next) q->promoting = 0;
         }
       } else if (!t->probe.active && held_count(t) > 0) {
@@ -859,6 +955,8 @@ int lr_tracer_run(lr_tracer_t *t) {
         }
         int was_probed = e->probe_sent;
         lr_pidns_fx_forget(e); /* 扣着等主人的时候自己死了 */
+        lr_gptrace_on_death(t, e, st);
+        lr_gptrace_tracer_gone(t, pid);
         lr_sysvshm_gone(t, e); /* 它挂着的 System V 共享内存（整个地址空间没了才真摘） */
         lr_sysvipc_gone(t, e); /* 它排着的队、欠着的 SEM_UNDO（最后一条线程没了才加回去） */
         const pid_t gone_tg = e->tgid > 0 ? e->tgid : pid;
@@ -868,7 +966,7 @@ int lr_tracer_run(lr_tracer_t *t) {
         lr_pidns_reap(t);
         if (was_probed) probe_settle(t); /* 它的回答不会来了 */
       }
-      arm_timer(t, held_count(t) > 0);
+      arm_timer(t, held_count(t) > 0 || lr_sysvipc_remote_waiters(t) > 0);
       continue;
     }
 
@@ -880,7 +978,15 @@ int lr_tracer_run(lr_tracer_t *t) {
        替它执行的 openat 不能被当成 guest 的路径去翻，期间来的信号先扣住 */
     if (e && lr_sysvshm_busy(e)) {
       int rs = lr_sysvshm_stop(t, e, (int)event, sig);
-      if (rs >= 0) tracee_resume(t, e, pid, rs);
+      if (rs >= 0) {
+        if (!lr_sysvshm_busy(e) && lr_gptrace_is_traced(e)) {
+          lr_regs_t xr;
+          memset(&xr, 0, sizeof xr);
+          lr_getregs(pid, &xr);
+          if (lr_gptrace_on_syscall_exit(t, e, &xr)) continue;
+        }
+        tracee_resume(t, e, pid, rs);
+      }
       continue;
     }
     /* 等在 semop / msgrcv / msgsnd 里的那条线程（sysvipc.c）：它睡在我们换上去的那条 ppoll 里，那条 ppoll 的每一停归那边；
@@ -889,6 +995,26 @@ int lr_tracer_run(lr_tracer_t *t) {
       int rs = lr_sysvipc_stop(t, e, (int)event, sig);
       if (rs == -1) continue;
       if (rs >= 0) {
+        if (!lr_sysvipc_busy(e) && lr_gptrace_is_traced(e)) {
+          lr_regs_t xr;
+          memset(&xr, 0, sizeof xr);
+          lr_getregs(pid, &xr);
+          if (lr_gptrace_on_syscall_exit(t, e, &xr)) continue;
+        }
+        tracee_resume(t, e, pid, rs);
+        continue;
+      }
+    }
+    if (e && lr_gptrace_wait_busy(e)) {
+      int rs = lr_gptrace_wait_stop(t, e, (int)event, sig);
+      if (rs == -1) continue;
+      if (rs >= 0) {
+        if (lr_gptrace_is_traced(e)) {
+          lr_regs_t xr;
+          memset(&xr, 0, sizeof xr);
+          lr_getregs(pid, &xr);
+          if (lr_gptrace_on_syscall_exit(t, e, &xr)) continue;
+        }
         tracee_resume(t, e, pid, rs);
         continue;
       }
@@ -910,6 +1036,10 @@ int lr_tracer_run(lr_tracer_t *t) {
       e->need_init_stop = 0;
       lr_syscalls_timens_settle(t, e); /* 进了别的 time 命名空间的孩子：这时候才写得进它的内存 */
       lr_pidns_settle(t, e);           /* CLONE_CHILD_SETTID 换成它自己那一层的号 */
+      if (lr_gptrace_is_traced(e)) {
+        lr_gptrace_init_stop(t, e);
+        continue;
+      }
       tracee_resume(t, e, pid, 0);
       continue;
     }
@@ -942,7 +1072,7 @@ int lr_tracer_run(lr_tracer_t *t) {
       if (t->probe.pending == 0) {
         t->probe.active = 0;
         if (t->probe.continued) release_tgid(t, t->probe.cont_tgid);
-        else arm_timer(t, held_count(t) > 0);
+        else arm_timer(t, held_count(t) > 0 || lr_sysvipc_remote_waiters(t) > 0);
       }
       /* 回答「还停着」的 group-stop 事件落到下面扣住分支（幂等）。 */
     }
@@ -989,6 +1119,8 @@ int lr_tracer_run(lr_tracer_t *t) {
                   pid, event, newpid);
         lr_tracee_t *child_e = lr_tracee_find(&t->tracees, (pid_t)newpid);
         int was_waiting = 0;
+        int gp_hold_child = 0;
+        int gp_hold_parent = 0;
         if (child_e) {
           was_waiting = child_e->wait_fork;
           child_e->wait_fork = 0;
@@ -1003,6 +1135,10 @@ int lr_tracer_run(lr_tracer_t *t) {
           child_e->guest_cmdline = e->guest_cmdline ? malloc(e->guest_cmdline_len) : NULL;
           child_e->guest_cmdline_len = child_e->guest_cmdline ? e->guest_cmdline_len : 0;
           if (child_e->guest_cmdline) memcpy(child_e->guest_cmdline, e->guest_cmdline, e->guest_cmdline_len); /* 不是 strdup：中间有 NUL */
+          free(child_e->guest_auxv);
+          child_e->guest_auxv = (e->guest_auxv && e->guest_auxv_len) ? malloc(e->guest_auxv_len) : NULL;
+          child_e->guest_auxv_len = child_e->guest_auxv ? e->guest_auxv_len : 0;
+          if (child_e->guest_auxv) memcpy(child_e->guest_auxv, e->guest_auxv, e->guest_auxv_len);
           child_e->in_loader = e->in_loader;
           /* 假身份跟着父线程（内核的身份是按线程的，fork / clone 都拷一份）；带着 CLONE_NEWUSER 的那条（入口摘掉了那一位、
              把孩子的身份算好放在 clone_cred 上）给孩子新的那一层 */
@@ -1055,12 +1191,17 @@ int lr_tracer_run(lr_tracer_t *t) {
           if (child_e->pid_traceall) child_e->trace_all = 1;
           /* 新进程用了这个号：以前用过这个号的那个进程 listen / connect 时记的身份作废（SO_PEERCRED） */
           if (!(event == PTRACE_EVENT_CLONE && (lr_arg(&fr, 0) & 0x00010000ul /* CLONE_THREAD */))) lr_pc_forget(child_e->pid);
+          gp_hold_parent = lr_gptrace_on_fork(t, e, child_e, event,
+                                              (event == PTRACE_EVENT_CLONE || via_clone) ? lr_arg(&fr, 0) : 0,
+                                              &gp_hold_child);
         }
         if (was_waiting) {
           lr_syscalls_timens_settle(t, child_e); /* 孩子已经停在那儿了：现在就换 */
           lr_pidns_settle(t, child_e);
-          tracee_resume(t, child_e, (pid_t)newpid, 0);
+          if (gp_hold_child) lr_gptrace_init_stop(t, child_e);
+          else tracee_resume(t, child_e, (pid_t)newpid, 0);
         }
+        if (gp_hold_parent) continue;
       }
       /* 父进程的 in_syscall 一个字都不动：fork 事件停在系统调用的中间，它是几
          就还是几。Under pure ptrace (LEANROOT_SECCOMP=0 / fallback) this is 1 ——
@@ -1090,19 +1231,20 @@ int lr_tracer_run(lr_tracer_t *t) {
       /* 假身份：多线程的进程由别的线程 execve 时，内核把那条线程的 tid 换成组长的、身份是**那条线程的**（按线程记，
          它可能自己用裸系统调用改过）—— 这一停报在组长的 pid 上，原来那条线程的 tid 在 GETEVENTMSG 里 */
       unsigned long former = 0;
+      lr_tracee_t *former_e = NULL;
       if (ptrace(PTRACE_GETEVENTMSG, pid, NULL, &former) == 0 && former > 0 && (pid_t)former != pid) {
-        lr_tracee_t *old = lr_tracee_find(&t->tracees, (pid_t)former);
-        if (old) lr_creds_copy(&e->cred, &old->cred);
+        former_e = lr_tracee_find(&t->tracees, (pid_t)former);
+        if (former_e) lr_creds_copy(&e->cred, &former_e->cred);
       }
       { /* 保存的、文件系统的跟着有效的走，能力重算（内核 execve 那一步）；入口看见的文件能力在发起 execve 的那条线程上 */
-        lr_tracee_t *src = former > 0 && (pid_t)former != pid ? lr_tracee_find(&t->tracees, (pid_t)former) : NULL;
-        if (!src) src = e;
+        lr_tracee_t *src = former_e ? former_e : e;
         lr_creds_exec_setid(&e->cred, src->exec_has_owner ? &src->exec_owner : NULL, src->exec_mode, src->exec_nosuid); /* setuid / setgid */
         lr_creds_exec(&e->cred, src->exec_fc_set ? &src->exec_fc : NULL, NULL);
         src->exec_fc_set = e->exec_fc_set = 0;
         e->dumpable = 1;
         lr_syscalls_timens_exec(t, e, src); /* time 命名空间：自己进 time_for_children、新的 vDSO */
       }
+      lr_gptrace_on_exec_event(t, e, former_e);
       lr_sysvshm_exec(t, e);   /* 旧地址空间挂着的 System V 共享内存全摘 */
       e->stopped = 0;
       if (e->probe_sent) {
@@ -1125,6 +1267,7 @@ int lr_tracer_run(lr_tracer_t *t) {
          退出码永远没人收（实测 _exit(7) 被报成 0，还留僵尸）。 */
       lr_pidns_robust_exit(t, e); /* robust 链表上主人是它的锁：字里的号换成宿主的，内核这就要走这张链表 */
       if (lr_pidns_exit_event(t, e)) continue; /* 一层的 1 号：里面的都死了再放它 */
+      if (lr_gptrace_on_exit_event(t, e)) continue;
       ptrace(PTRACE_CONT, pid, NULL, NULL); /* 让它走完最后一程 */
       continue;
     }
@@ -1141,6 +1284,9 @@ int lr_tracer_run(lr_tracer_t *t) {
         continue;
       }
     }
+    if ((event == PTRACE_EVENT_STOP || is_group_stop_sig(sig)) &&
+        lr_gptrace_on_signal(t, e, (int)event, sig))
+      continue;
     if (is_group_stop_sig(sig)) {
       /* group-stop：seized 模式包在 PTRACE_EVENT_STOP 里，TRACEME 模式是
          普通 stop（本机回退路径）—— 两种都扣。有处理函数的（SIGTSTP 等）
@@ -1183,6 +1329,7 @@ int lr_tracer_run(lr_tracer_t *t) {
         fprintf(stderr, "[tracer] pid %d: syscall nr=%lu %s arg0=%lx\n", pid,
                 lr_syscall(&dbgr), e->in_syscall ? "EXIT" : "ENTER", lr_arg(&dbgr, 0));
       if (!e->in_syscall) {
+        if (lr_gptrace_on_syscall_enter(t, e, &dbgr)) continue;
         lr_tracee_scratch_begin(e);
         lr_syscall_enter(t, e);
         lr_tracee_scratch_end(e);
@@ -1193,6 +1340,8 @@ int lr_tracer_run(lr_tracer_t *t) {
         }
         e->in_syscall = 1;
         ptrace(PTRACE_SYSCALL, pid, NULL, NULL);
+        if (t->seized && lr_gptrace_interrupt_pending(e))
+          ptrace(PTRACE_INTERRUPT, pid, NULL, NULL);
       } else {
         /* 被信号打断、内核要重启的（-ERESTARTSYS 那族）：重启时再从同一组参数读路径，
            那几段 scratch 留到重启的入口再收（tracee.h） */
@@ -1201,12 +1350,25 @@ int lr_tracer_run(lr_tracer_t *t) {
         lr_syscall_exit(t, e);
         if (!restart) lr_tracee_scratch_end(e);
         e->in_syscall = 0;
+        if (e->gp_enter_exec == 2) {
+          if (lr_gptrace_on_exec_ready(t, e)) continue;
+          tracee_resume(t, e, pid, 0);
+          continue;
+        }
+        if (lr_gptrace_is_traced(e)) {
+          lr_regs_t xregs;
+          memset(&xregs, 0, sizeof xregs);
+          lr_getregs(pid, &xregs);
+          if (lr_gptrace_on_syscall_exit(t, e, &xregs)) continue;
+        }
+        if (lr_gptrace_check_interrupt(t, e)) continue;
         tracee_resume(t, e, pid, 0);
       }
       continue;
     }
 
     if (sig == SIGTRAP) { /* 未知 trap：打 PC 方便查，然后继续 */
+      if (lr_gptrace_on_signal(t, e, (int)event, sig)) continue;
       lr_regs_t d2;
       if (t->verbose >= 3 && lr_getregs(pid, &d2) == 0)
         fprintf(stderr, "[tracer] pid %d: SIGTRAP at ip=%lx sp=%lx\n", pid, lr_ip(&d2), lr_sp(&d2));
@@ -1220,6 +1382,7 @@ int lr_tracer_run(lr_tracer_t *t) {
     if (sig == SIGCONT) {
       e->stopped = 0;
       release_tgid(t, lr_tgid_of(pid));
+      if (lr_gptrace_on_signal(t, e, (int)event, sig)) continue;
       tracee_resume(t, e, pid, SIGCONT);
       continue;
     }
@@ -1239,6 +1402,7 @@ int lr_tracer_run(lr_tracer_t *t) {
         unsigned long nr = lr_syscall(&r);
         if (lr_syscalls_guest_trap(e, &r, (unsigned long)si.si_syscall)) { /* 客体自己装的过滤器 TRAP 的：原样投给它 */
           e->in_syscall = 0;
+          if (lr_gptrace_on_signal(t, e, (int)event, SIGSYS)) continue;
           tracee_resume(t, e, pid, SIGSYS);
           continue;
         }
@@ -1292,12 +1456,14 @@ int lr_tracer_run(lr_tracer_t *t) {
         lr_set_ret(&r, ret);
         lr_setregs(pid, &r);
         e->in_syscall = 0;
+        if (lr_gptrace_on_syscall_exit(t, e, &r)) continue;
         tracee_resume(t, e, pid, 0);
         if (t->verbose >= 1)
           fprintf(stderr, "leanroot: seccomp SIGSYS syscall=%lu -> %ld\n", nr, ret);
         continue;
       }
     }
+    if (lr_gptrace_on_signal(t, e, (int)event, sig)) continue;
     if (t->verbose >= 3 && (sig == SIGSEGV || sig == SIGILL || sig == SIGBUS)) {
       lr_regs_t d3;
       lr_getregs(pid, &d3);

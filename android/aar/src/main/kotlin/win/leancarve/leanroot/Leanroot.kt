@@ -20,6 +20,7 @@ object Leanroot {
         val host: String,
         val guest: String = host,
         val noDeref: Boolean = false,
+        val readOnly: Boolean = false,
     )
 
     data class Config(
@@ -33,6 +34,17 @@ object Leanroot {
         val binds: List<Binding> = emptyList(),
         val verbose: Int? = null,
         val seccomp: Boolean = true,
+        val systemBinds: Boolean = false,
+        val qemu: String? = null,
+        val ipcSocket: String? = null,
+    )
+
+    /** Return the standard host system bind mounts (/dev, /proc, /sys). */
+    @JvmStatic
+    fun systemBindings(): List<Binding> = listOf(
+        Binding("/dev"),
+        Binding("/proc"),
+        Binding("/sys"),
     )
 
     /** Return paths to the extracted tracer and loader binaries. */
@@ -52,6 +64,7 @@ object Leanroot {
         val argv = mutableListOf(binaries.tracer.absolutePath)
         if (config.fakeRoot) argv.add("-0")
         if (config.link2symlink) argv.add("-l")
+        if (config.systemBinds) argv.add("-s")
         argv.add("-r")
         argv.add(config.rootfs)
         for (b in config.binds) {
@@ -60,6 +73,10 @@ object Leanroot {
                 if (b.guest != b.host) {
                     append(':')
                     append(b.guest)
+                }
+                if (b.readOnly) {
+                    if (b.guest == b.host) append(':')
+                    append(":ro")
                 }
                 if (b.noDeref) append('!')
             }
@@ -71,6 +88,14 @@ object Leanroot {
         if (config.kernelRelease != null) {
             argv.add("-k")
             argv.add(config.kernelRelease)
+        }
+        if (config.qemu != null) {
+            argv.add("-q")
+            argv.add(config.qemu)
+        }
+        if (config.ipcSocket != null) {
+            argv.add("--ipc-socket")
+            argv.add(config.ipcSocket)
         }
         if (config.verbose != null) {
             argv.add("-v")
