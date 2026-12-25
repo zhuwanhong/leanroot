@@ -266,7 +266,7 @@ void lr_pidns_fork(lr_tracer_t *t, lr_tracee_t *parent, lr_tracee_t *child, unsi
     child->want_prelude = 2; /* PR_SET_CHILD_SUBREAPER（syscalls.c） */
   }
   if ((event != PTRACE_EVENT_CLONE && !fork_by_clone) || !fr) return;
-#if defined(LEANROOT_AARCH64)
+#if defined(LEANROOT_AARCH64) || defined(LEANROOT_RISCV64)
   const unsigned long ctid = lr_arg(fr, 4);
 #else
   const unsigned long ctid = lr_arg(fr, 3);
@@ -970,10 +970,11 @@ static void ns_list(sbuf_t *b, const lr_nsobj_t *view, pid_t host) {
   if (!lr_pidns_covers(view, r->ns)) return;
   for (int k = L; k <= r->ns->plevel; k++) sput(b, "\t%d", r->v[k]);
 }
-char *lr_pidns_fix_status(const lr_nsobj_t *view, pid_t tg, pid_t tid, char *text) {
+char *lr_pidns_fix_status(const lr_nsobj_t *view, pid_t tg, pid_t tid, pid_t tracer_host_pid, char *text) {
   if (!text) return NULL;
   sbuf_t b = {0};
   long pgid = -1, sid = -1;
+  int tv = tracer_host_pid > 0 ? lr_pidns_h2v(view, tracer_host_pid) : 0;
   for (char *line = text, *nl; line && *line; line = nl) {
     nl = strchr(line, '\n');
     if (nl) *nl++ = 0;
@@ -982,7 +983,7 @@ char *lr_pidns_fix_status(const lr_nsobj_t *view, pid_t tg, pid_t tid, char *tex
     if (!strncmp(line, "Tgid:", 5)) sput(&b, "Tgid:\t%d\n", lr_pidns_h2v(view, tg));
     else if (!strncmp(line, "Pid:", 4)) sput(&b, "Pid:\t%d\n", lr_pidns_h2v(view, tid));
     else if (!strncmp(line, "PPid:", 5)) sput(&b, "PPid:\t%d\n", lr_pidns_h2v(view, (pid_t)strtol(line + 5, NULL, 10)));
-    else if (!strncmp(line, "TracerPid:", 10)) sput(&b, "TracerPid:\t0\n"); /* 跟着它的是 leanroot：客体眼里没人跟 */
+    else if (!strncmp(line, "TracerPid:", 10)) sput(&b, "TracerPid:\t%d\n", tv > 0 ? tv : 0);
     else if (!strncmp(line, "NStgid:", 7)) { sput(&b, "NStgid:"); ns_list(&b, view, tg); sput(&b, "\n"); }
     else if (!strncmp(line, "NSpid:", 6)) { sput(&b, "NSpid:"); ns_list(&b, view, tid); sput(&b, "\n"); }
     else if (!strncmp(line, "NSpgid:", 7)) { sput(&b, "NSpgid:"); ns_list(&b, view, (pid_t)pgid); sput(&b, "\n"); }

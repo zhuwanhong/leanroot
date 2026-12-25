@@ -84,6 +84,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       test_scratch
       test_unixsock
       test_procfd
+      test_qemu
+      test_ipcd
+      test_gptrace
       test_api
     )
       add_executable(${t} "tests/unit/${t}.c")

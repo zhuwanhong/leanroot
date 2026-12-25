@@ -58,6 +58,8 @@ void lr_config_free(lr_config_t *cfg) {
   free(cfg->cli.rootfs);
   free(cfg->cli.cwd);
   free(cfg->cli.kernel_release);
+  free(cfg->cli.qemu);
+  free(cfg->cli.ipc_socket);
   if (cfg->cli.cmd) {
     for (size_t i = 0; i < cfg->cli.ncmd; i++) free(cfg->cli.cmd[i]);
     free(cfg->cli.cmd);
@@ -73,9 +75,10 @@ int lr_config_set_rootfs(lr_config_t *cfg, const char *rootfs) {
   return dup_into(&cfg->cli.rootfs, rootfs);
 }
 
-int lr_config_add_bind(lr_config_t *cfg, const char *host_path,
-                       const char *guest_path, int no_deref) {
+int lr_config_add_bind_flags(lr_config_t *cfg, const char *host_path,
+                             const char *guest_path, unsigned flags) {
   if (!cfg || !host_path || !host_path[0]) return -EINVAL;
+  if (flags & ~(LR_BIND_NO_DEREF | LR_BIND_READONLY)) return -EINVAL;
   const char *gp = (guest_path && guest_path[0]) ? guest_path : host_path;
   lr_binding_t *nb = realloc(cfg->cli.binds, (cfg->cli.nbind + 1) * sizeof *nb);
   if (!nb) return -ENOMEM;
@@ -91,8 +94,25 @@ int lr_config_add_bind(lr_config_t *cfg, const char *host_path,
   }
   b->host_len = strlen(b->host);
   b->guest_len = strlen(b->guest);
-  b->no_deref = no_deref ? 1 : 0;
+  b->no_deref = (flags & LR_BIND_NO_DEREF) ? 1 : 0;
+  b->readonly = (flags & LR_BIND_READONLY) ? 1 : 0;
   cfg->cli.nbind++;
+  return 0;
+}
+
+int lr_config_add_bind(lr_config_t *cfg, const char *host_path,
+                       const char *guest_path, int no_deref) {
+  return lr_config_add_bind_flags(cfg, host_path, guest_path,
+                                  no_deref ? LR_BIND_NO_DEREF : 0);
+}
+
+int lr_config_add_system_binds(lr_config_t *cfg) {
+  static const char *const paths[] = { "/dev", "/proc", "/sys" };
+  if (!cfg) return -EINVAL;
+  for (size_t i = 0; i < sizeof paths / sizeof paths[0]; i++) {
+    int rc = lr_config_add_bind_flags(cfg, paths[i], NULL, 0);
+    if (rc != 0) return rc;
+  }
   return 0;
 }
 
@@ -117,6 +137,18 @@ int lr_config_set_kernel_release(lr_config_t *cfg, const char *release) {
   if (!cfg) return -EINVAL;
   if (release && (!release[0] || strlen(release) > 64)) return -EINVAL;
   return dup_into(&cfg->cli.kernel_release, release);
+}
+
+int lr_config_set_qemu(lr_config_t *cfg, const char *qemu_cmd) {
+  if (!cfg) return -EINVAL;
+  if (qemu_cmd && !qemu_cmd[0]) return -EINVAL;
+  return dup_into(&cfg->cli.qemu, qemu_cmd);
+}
+
+int lr_config_set_ipc_socket(lr_config_t *cfg, const char *socket_path) {
+  if (!cfg) return -EINVAL;
+  if (socket_path && !socket_path[0]) return -EINVAL;
+  return dup_into(&cfg->cli.ipc_socket, socket_path);
 }
 
 int lr_config_set_loader(lr_config_t *cfg, const char *loader_path) {
@@ -184,10 +216,15 @@ int lr_run(const lr_config_t *cfg) {
   cli->rootfs = strdup(cfg->cli.rootfs);
   cli->cwd = strdup(cfg->cli.cwd ? cfg->cli.cwd : "/");
   cli->kernel_release = cfg->cli.kernel_release ? strdup(cfg->cli.kernel_release) : NULL;
+  cli->qemu = cfg->cli.qemu ? strdup(cfg->cli.qemu) : NULL;
+  cli->ipc_socket = cfg->cli.ipc_socket ? strdup(cfg->cli.ipc_socket) : NULL;
   cli->nbind = cfg->cli.nbind;
   cli->ncmd = cfg->cli.ncmd;
 
-  if (!cli->rootfs || !cli->cwd || (cfg->cli.kernel_release && !cli->kernel_release)) goto oom;
+  if (!cli->rootfs || !cli->cwd ||
+      (cfg->cli.kernel_release && !cli->kernel_release) ||
+      (cfg->cli.qemu && !cli->qemu) ||
+      (cfg->cli.ipc_socket && !cli->ipc_socket)) goto oom;
   if (cli->nbind > 0) {
     cli->binds = calloc(cli->nbind, sizeof *cli->binds);
     if (!cli->binds) goto oom;
@@ -198,6 +235,7 @@ int lr_run(const lr_config_t *cfg) {
       cli->binds[i].host_len = strlen(cli->binds[i].host);
       cli->binds[i].guest_len = strlen(cli->binds[i].guest);
       cli->binds[i].no_deref = cfg->cli.binds[i].no_deref;
+      cli->binds[i].readonly = cfg->cli.binds[i].readonly;
     }
   }
   cli->cmd = calloc(cli->ncmd + 1, sizeof(char *));

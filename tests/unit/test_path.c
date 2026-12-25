@@ -270,14 +270,14 @@ int main(void) {
     lr_binding_t bs[3];
     bs[0] = cfg.binds[0];
     bs[1] = cfg.binds[1];
-    bs[2] = (lr_binding_t){ str("/host/w/d"), str("/work"), 9, 5, 0, NULL }; /* 后挂的，盖住 /work */
+    bs[2] = (lr_binding_t){ str("/host/w/d"), str("/work"), 9, 5, 0, NULL, 0 }; /* 后挂的，盖住 /work */
     c2.binds = bs;
     c2.nbind = 3;
     char *h = lr_guest_to_host(&c2, "/work/a");
     check("叠放：后挂的盖住先挂的", h, "/host/w/d/a");
     free(h);
     lr_pathcfg_t c3 = { str("/rf/new"), 7, NULL, 0, NULL, 0 };
-    lr_binding_t old = { str("/rf"), str("/old"), 3, 4, 0, NULL }; /* pivot_root：旧根挂在 /old */
+    lr_binding_t old = { str("/rf"), str("/old"), 3, 4, 0, NULL, 0 }; /* pivot_root：旧根挂在 /old */
     c3.binds = &old;
     c3.nbind = 1;
     char *g = lr_host_to_guest(&c3, "/rf/new/x");
@@ -420,8 +420,8 @@ int main(void) {
     check("has_host_alias：嵌套绑定重叠为 1", lr_pathcfg_has_host_alias(&cfg) ? "yes" : "no", "yes");
     lr_pathcfg_t plain = { str("/rf"), 3, NULL, 0, NULL, 0 };
     lr_binding_t pb[2] = {
-      { str("/host/p"), str("/work"), strlen("/host/p"), strlen("/work"), 0, NULL },
-      { str("/rf/tmp"), str("/dev/shm"), strlen("/rf/tmp"), strlen("/dev/shm"), 0, NULL }, /* rootfs-internal：不算别名 */
+      { str("/host/p"), str("/work"), strlen("/host/p"), strlen("/work"), 0, NULL, 0 },
+      { str("/rf/tmp"), str("/dev/shm"), strlen("/rf/tmp"), strlen("/dev/shm"), 0, NULL, 0 }, /* rootfs-internal：不算别名 */
     };
     plain.binds = pb;
     plain.nbind = 2;
@@ -429,12 +429,12 @@ int main(void) {
 
     /* 别名绑定：同一个宿主目录同时挂 /root/projects/demo（深度 3，在前）和 /work（深度 1，在后） */
     lr_binding_t ab[2] = {
-      { str("/host/p"), str("/root/projects/demo"), strlen("/host/p"), strlen("/root/projects/demo"), 0, NULL },
-      { str("/host/p"), str("/work"), strlen("/host/p"), strlen("/work"), 0, NULL },
+      { str("/host/p"), str("/root/projects/demo"), strlen("/host/p"), strlen("/root/projects/demo"), 0, NULL, 0 },
+      { str("/host/p"), str("/work"), strlen("/host/p"), strlen("/work"), 0, NULL, 0 },
     };
     lr_binding_t ab_data[2] = {
-      { str("/data/user/0/pkg/proj"), str("/root/projects/App"), strlen("/data/user/0/pkg/proj"), strlen("/root/projects/App"), 0, NULL },
-      { str("/data/user/0/pkg/proj"), str("/work"), strlen("/data/user/0/pkg/proj"), strlen("/work"), 0, NULL },
+      { str("/data/user/0/pkg/proj"), str("/root/projects/App"), strlen("/data/user/0/pkg/proj"), strlen("/root/projects/App"), 0, NULL, 0 },
+      { str("/data/user/0/pkg/proj"), str("/work"), strlen("/data/user/0/pkg/proj"), strlen("/work"), 0, NULL, 0 },
     };
     lr_pathcfg_t ac = { str("/rf"), 3, ab, 2, NULL, 0 };
     lr_pathcfg_t ad = { str("/rf"), 3, ab_data, 2, NULL, 0 };
@@ -472,8 +472,8 @@ int main(void) {
 
     /* 魔术链接回调：从 /proc/self/fd/7/../../root/projects/demo/a 解析 */
     lr_binding_t mb[2] = {
-      { str("/host/w"), str("/root/projects/demo"), strlen("/host/w"), strlen("/root/projects/demo"), 0, NULL },
-      { str("/host/w"), str("/work"), strlen("/host/w"), strlen("/work"), 0, NULL },
+      { str("/host/w"), str("/root/projects/demo"), strlen("/host/w"), strlen("/root/projects/demo"), 0, NULL, 0 },
+      { str("/host/w"), str("/work"), strlen("/host/w"), strlen("/work"), 0, NULL, 0 },
     };
     lr_pathcfg_t mc = { str("/rf"), 3, mb, 2, NULL, 0 };
     lr_path_dir_pref = mock_dir_pref;

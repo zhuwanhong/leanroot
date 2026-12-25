@@ -13,6 +13,10 @@
 #ifndef LEANROOT_MOUNTS_H
 #define LEANROOT_MOUNTS_H
 
+#include <limits.h>
+#include <stdint.h>
+#include <sys/types.h>
+
 #include "path.h"
 #include "leanroot/core/userns.h"
 
@@ -92,6 +96,7 @@ typedef struct {
   /* 看不见：传播过来的那一份落在别的挂载底下 —— 真的挂载点放在这里，binds[i].guest 换成一个
      永远对不上的占位（"\001"），路径翻译、按路径找挂载点都碰不到它；/proc/mounts、mountinfo 照列。盖着它的那层没了就换回来。NULL = 看得见 */
   char *hguest;
+  uint64_t uniq_id; /* Monotonic 64-bit mount ID for statx/statmount/listmount. */
 } lr_mntinfo_t;
 
 typedef struct {
@@ -113,6 +118,7 @@ typedef struct {
   struct lr_userns *uowner;  /* 归哪一层用户命名空间（建它那一刻建的那个在哪一层；NULL = 最外面那一层；拿着一个引用）：
                                 在这里 mount 要在那一层有能力 */
   void *next_tab;            /* 所有活着的表串成一串（传播要挨个看） */
+  uint64_t root_uniq_id;     /* Monotonic 64-bit mount ID for the rootfs layer. */
 } lr_mnttab_t;
 
 /* lr_mnt_add 的可选项（NULL = 全是默认：读写、列表时照底下那一层）。字符串抄一份；tmp 另拿一个引用。 */
@@ -226,6 +232,47 @@ int lr_fsroot_set(lr_fsroot_t *f, const char *root);
 const lr_pathcfg_t *lr_fsroot_view(lr_fsroot_t *f, const lr_mnttab_t *m);
 /* 视图坐标（规范的 guest 路径）→ 会话坐标。malloc。 */
 char *lr_fsroot_to_session(const lr_fsroot_t *f, const char *vpath);
+
+/* Cover lookup returning monotonic 64-bit mount ID and legacy 32-bit mountinfo ID. */
+void lr_mnt_cover_uniq(const lr_mnttab_t *m, const char *guest, uint64_t *uniq_id, uint32_t *old_id);
+
+/* Atomic two-phase mount attribute and propagation update (mount_setattr(2)). */
+int lr_mnt_setattr(lr_mnttab_t *m, const char *guest, unsigned long set_flags, unsigned long clr_flags,
+                   int has_atime, unsigned long atime_flag, unsigned long prop_type, int rec,
+                   const lr_mnt_use_t *uses, size_t nuses);
+
+/* Detached mount tree for open_tree(OPEN_TREE_CLONE), open_tree_attr, fsmount, and move_mount. */
+typedef struct lr_mnt_node {
+  char *rel;  /* Relative path from tree root: "" for root, "/sub" for children. */
+  char *host;
+  int kind;   /* LR_MNT_BIND or LR_MNT_TMPFS. */
+  lr_mntopt_t opt;
+  int parent; /* -1 for root, else index in nodes[]. */
+  int is_dir;
+} lr_mnt_node_t;
+typedef struct lr_mnt_tree {
+  lr_mnt_node_t *nodes;
+  size_t n;
+} lr_mnt_tree_t;
+lr_mnt_tree_t *lr_mnt_tree_new_single(const char *host, int kind, const lr_mntopt_t *opt, int is_dir);
+lr_mnt_tree_t *lr_mnt_tree_clone(const lr_mnttab_t *m, const char *session_src, const char *host_src,
+                                 int rec, int is_dir, int *err);
+int lr_mnt_tree_setattr(lr_mnt_tree_t *tr, unsigned long set_flags, unsigned long clr_flags,
+                        int has_atime, unsigned long atime_flag, unsigned long prop_type, int rec);
+int lr_mnt_tree_attach(lr_mnttab_t *m, lr_mnt_tree_t *tr, const char *dst_session, int dst_is_dir, int beneath);
+void lr_mnt_tree_free(lr_mnt_tree_t *tr);
+
+/* statmount(2) and listmount(2) queries scoped to view_root. */
+typedef struct {
+  uint64_t mnt_id, mnt_parent_id;
+  uint32_t mnt_id_old, mnt_parent_id_old;
+  uint32_t sb_dev_major, sb_dev_minor, sb_flags;
+  uint64_t sb_magic, mnt_attr, mnt_propagation, mnt_peer_group, mnt_master, propagate_from;
+  char fstype[64], mnt_root[PATH_MAX], mnt_point[PATH_MAX];
+} lr_mnt_stat_t;
+ssize_t lr_mnt_list(const lr_mnttab_t *m, const char *view_root, uint64_t target_id,
+                    uint64_t last_id, int reverse, uint64_t *out, size_t cap);
+int lr_mnt_stat(const lr_mnttab_t *m, const char *view_root, uint64_t mnt_id, lr_mnt_stat_t *out);
 
 /* 删一个目录树（tmpfs 卸掉时用）。 */
 void lr_rm_rf(const char *path);

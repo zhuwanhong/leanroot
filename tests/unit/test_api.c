@@ -35,11 +35,23 @@ int main(void) {
     ok(lr_config_set_rootfs(cfg, "/tmp") == 0, "set_rootfs succeeds");
     ok(lr_config_add_bind(cfg, "", "/x", 0) == -EINVAL, "empty bind host rejected");
     ok(lr_config_add_bind(cfg, "/dev", NULL, 0) == 0, "add_bind with NULL guest uses host");
+    ok(lr_config_add_bind_flags(cfg, "/etc", "/ro_etc", LR_BIND_READONLY | LR_BIND_NO_DEREF) == 0,
+       "add_bind_flags accepts LR_BIND_READONLY | LR_BIND_NO_DEREF");
+    ok(lr_config_add_bind_flags(cfg, "/etc", "/bad", 0x80u) == -EINVAL,
+       "add_bind_flags rejects unknown flags");
+    ok(lr_config_add_system_binds(cfg) == 0, "add_system_binds succeeds");
+    ok(lr_config_add_system_binds(NULL) == -EINVAL, "add_system_binds(NULL) rejected");
     ok(lr_config_set_cwd(cfg, "/") == 0, "set_cwd succeeds");
     lr_config_set_fake_id(cfg, 0, 0);
     lr_config_set_link2symlink(cfg, 1);
     ok(lr_config_set_kernel_release(cfg, "6.12.0-test") == 0, "set_kernel_release succeeds");
     ok(lr_config_set_kernel_release(cfg, "") == -EINVAL, "empty kernel_release rejected");
+    ok(lr_config_set_qemu(cfg, "/bin/true") == 0, "set_qemu succeeds");
+    ok(lr_config_set_qemu(cfg, "") == -EINVAL, "empty qemu rejected");
+    ok(lr_config_set_qemu(cfg, NULL) == 0, "set_qemu(NULL) clears emulator");
+    ok(lr_config_set_ipc_socket(cfg, "/tmp/lr.sock") == 0, "set_ipc_socket succeeds");
+    ok(lr_config_set_ipc_socket(cfg, "") == -EINVAL, "empty ipc_socket rejected");
+    ok(lr_config_set_ipc_socket(cfg, NULL) == 0, "set_ipc_socket(NULL) clears socket");
     ok(lr_config_set_loader(cfg, "/nonexistent/loader") == 0, "set_loader succeeds");
     ok(lr_config_set_tmp_dir(cfg, "/tmp") == 0, "set_tmp_dir succeeds");
     ok(lr_config_set_l2s_dir(cfg, "/tmp/l2s") == 0, "set_l2s_dir succeeds");

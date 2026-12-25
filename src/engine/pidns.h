@@ -36,7 +36,7 @@ void lr_pidns_free_all(void);
 void lr_pidns_keep(lr_nsobj_t *n);
 /* /proc 里的文件照 view 那一层改号（view NULL = 最外面那一层）：status 的 Tgid / Pid / PPid / TracerPid / NStgid / NSpid / NSpgid / NSsid，
    stat 的 pid / ppid / pgrp / session / tpgid。text 是宿主那份（malloc，拿走）；回改过的（malloc） */
-char *lr_pidns_fix_status(const lr_nsobj_t *view, pid_t tg, pid_t tid, char *text);
+char *lr_pidns_fix_status(const lr_nsobj_t *view, pid_t tg, pid_t tid, pid_t tracer_host_pid, char *text);
 char *lr_pidns_fix_stat(const lr_nsobj_t *view, char *text);
 /* 目录项（getdents 出口）：view 那一层的 /proc 根（task 0）或者 /proc/<号>/task（task 1）—— 数字的换成那一层的号、看不见的去掉。回新的长度 */
 long lr_pidns_fix_dirents(const lr_nsobj_t *view, unsigned char *buf, long n, int legacy);

@@ -18,4 +18,8 @@ Files without `user.leanroot.owner` default to `0:0` (`root:root`). Tools unpack
 
 ## Mapped Privileged Attributes: `user.leanroot.x.<name>`
 
-Guest attributes under `security.*` (such as `security.capability`) and `trusted.*` are stored on the host under `user.leanroot.x.<original-name>` and mapped back transparently on `getxattr(2)` / `setxattr(2)` / `listxattr(2)` / `removexattr(2)`.
+Guest attributes under `security.*` (such as `security.capability`), `trusted.*`, `system.posix_acl_access`, and `system.posix_acl_default` are stored on the host under `user.leanroot.x.<original-name>` and mapped back transparently on `getxattr(2)` / `setxattr(2)` / `listxattr(2)` / `removexattr(2)`.
+
+Raw host `security.*`, `trusted.*`, `system.posix_acl_access`, and `system.posix_acl_default` attributes are hidden from guest `listxattr(2)` so host metadata does not collide with guest metadata.
+
+POSIX ACL entries store outer-namespace numeric UIDs/GIDs in the standard Linux `posix_acl_xattr_header` / `posix_acl_xattr_entry` format (version 2, little-endian), translated across user namespaces on read and write. Access ACLs participate in permission checks (`acl(5)`), mode synchronization (`chmod(2)`), and default ACL inheritance on file and directory creation.

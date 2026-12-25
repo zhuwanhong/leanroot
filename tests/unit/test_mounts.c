@@ -37,8 +37,8 @@ static void g2h(const lr_pathcfg_t *c, const char *g, const char *want) {
 
 int main(void) {
   static lr_binding_t app[2];
-  app[0] = (lr_binding_t){ "/hdev", "/dev", 5, 4, 0, NULL };
-  app[1] = (lr_binding_t){ "/rf/tmp", "/dev/shm", 7, 8, 0, NULL };
+  app[0] = (lr_binding_t){ "/hdev", "/dev", 5, 4, 0, NULL, 0 };
+  app[1] = (lr_binding_t){ "/rf/tmp", "/dev/shm", 7, 8, 0, NULL, 0 };
   lr_pathcfg_t cfg = { "/rf", 3, app, 2, "/l2s", 4 };
   lr_mnttab_t m;
   checki("init", lr_mnt_init(&m, &cfg), 0);
@@ -201,7 +201,7 @@ int main(void) {
   /* 列出来（/proc/mounts、mountinfo）—— 另起一张干净的表 */
   {
     static lr_binding_t app2[1];
-    app2[0] = (lr_binding_t){ "/hdev", "/dev", 5, 4, 0, NULL };
+    app2[0] = (lr_binding_t){ "/hdev", "/dev", 5, 4, 0, NULL, 0 };
     lr_pathcfg_t cfg2 = { "/rf", 3, app2, 1, "/l2s", 4 };
     lr_mnttab_t m2;
     lr_mnt_init(&m2, &cfg2);
@@ -262,7 +262,7 @@ int main(void) {
   /* 传播、开着写 / 在用的那几样：照内核 Documentation/filesystems/sharedsubtree.rst 和 umount(2) / mount(2) 的 EBUSY */
   {
     static lr_binding_t app3[1];
-    app3[0] = (lr_binding_t){ "/hdev", "/dev", 5, 4, 0, NULL };
+    app3[0] = (lr_binding_t){ "/hdev", "/dev", 5, 4, 0, NULL, 0 };
     lr_pathcfg_t cfg3 = { "/rf", 3, app3, 1, "/l2s", 4 };
     lr_mnttab_t m3;
     checki("init（第三张）", lr_mnt_init(&m3, &cfg3), 0);
@@ -312,6 +312,131 @@ int main(void) {
     checki("回读写（整个）", lr_mnt_remount_x(&m3, "/s", 0, 0, NULL, 0), 0);
     checki("…/p 也回来了", (long)(lr_mnt_flags_at(&m3, "/p/x") & LR_MF_RDONLY), 0);
     lr_mnt_free(&m3);
+  }
+
+  /* Read-only startup bind mounts (:ro) enforce LR_MF_RDONLY immediately,
+   * appear in /proc/mounts and mountinfo, and lock LR_MF_LOCK_RO across userns. */
+  {
+    static lr_binding_t ro_app[2];
+    ro_app[0] = (lr_binding_t){ "/hro", "/ro", 4, 3, 0, NULL, 1 };
+    ro_app[1] = (lr_binding_t){ "/hrw", "/rw", 4, 3, 0, NULL, 0 };
+    lr_pathcfg_t ro_cfg = { "/rf", 3, ro_app, 2, "/l2s", 4 };
+    lr_mnttab_t rm;
+    checki("ro startup init", lr_mnt_init(&rm, &ro_cfg), 0);
+    checki("ro startup enforce has LR_MF_RDONLY", (long)(rm.enforce & LR_MF_RDONLY), (long)LR_MF_RDONLY);
+    checki("ro startup path has LR_MF_RDONLY", (long)(lr_mnt_flags_at(&rm, "/ro/file") & LR_MF_RDONLY), (long)LR_MF_RDONLY);
+    checki("rw startup path lacks LR_MF_RDONLY", (long)(lr_mnt_flags_at(&rm, "/rw/file") & LR_MF_RDONLY), 0);
+    const char *base = "leanroot / leanroot rw,relatime 0 0\n";
+    char *mt = lr_mnt_render(&rm, "/", base, 0);
+    check("ro startup rendered in /proc/mounts", mt && strstr(mt, " /ro leanroot ro,") && !strstr(mt, " /rw ") ? "yes" : (mt ? mt : "null"), "yes");
+    free(mt);
+    char *mi = lr_mnt_render(&rm, "/", base, 1);
+    check("ro startup rendered in mountinfo", mi && strstr(mi, " / /ro ro,") ? "yes" : (mi ? mi : "null"), "yes");
+    free(mi);
+    int uerr = 0;
+    lr_userns_t *uns = lr_userns_new(NULL, 0, 0, 1, &uerr);
+    lr_mntns_t *ns = lr_mntns_clone(&rm, uns);
+    check("ro startup clone across userns locks LR_MF_LOCK_RO",
+          ns && (ns->mnt.info[0].flags & (LR_MF_RDONLY | LR_MF_LOCK_RO)) == (LR_MF_RDONLY | LR_MF_LOCK_RO) ? "yes" : "no", "yes");
+    lr_mntns_unref(ns);
+    lr_userns_unref(uns);
+    lr_mnt_free(&rm);
+  }
+
+  /* Track 1: unique mount IDs, lr_mnt_setattr, detached mount trees, listmount, and statmount */
+  {
+    lr_pathcfg_t pcfg = { "/rf", 3, NULL, 0, "/l2s", 4 };
+    lr_mnttab_t tm;
+    checki("t1 init", lr_mnt_init(&tm, &pcfg), 0);
+    uint64_t ruid = 0, u1 = 0, u2 = 0, u3 = 0;
+    uint32_t roid = 0, o1 = 0;
+    lr_mnt_cover_uniq(&tm, "/", &ruid, &roid);
+    check("t1 root uniq_id > 0 and old_id == 1", ruid > 0 && roid == 1 ? "yes" : "no", "yes");
+
+    lr_mntopt_t o_a = { NULL, 0, "tmpfs", "tmpfs", NULL, 10, {0, 0, 0} };
+    long ia = lr_mnt_add(&tm, "/a", "/ha", LR_MNT_BIND, &o_a);
+    lr_mntopt_t o_sub = { NULL, 0, "tmpfs", "tmpfs", NULL, 11, {0, 0, 0} };
+    long isub = lr_mnt_add(&tm, "/a/sub", "/hsub", LR_MNT_BIND, &o_sub);
+    check("t1 added mounts have distinct uniq_id",
+          ia >= 0 && isub >= 0 && tm.info[ia].uniq_id != ruid &&
+              tm.info[isub].uniq_id != tm.info[ia].uniq_id ? "yes" : "no", "yes");
+    lr_mnt_cover_uniq(&tm, "/a/file", &u1, &o1);
+    check("t1 cover_uniq resolves /a/file to /a",
+          u1 == tm.info[ia].uniq_id && o1 == 1000u + tm.info[ia].id ? "yes" : "no", "yes");
+
+    /* lr_mnt_setattr: writer EBUSY, atomic recursive check, and success */
+    lr_mnt_use_t wuse = { tm.serial, tm.info[isub].id, 1 };
+    checki("t1 recursive setattr rdonly fails EBUSY with writer on child",
+           lr_mnt_setattr(&tm, "/a", LR_MF_RDONLY, 0, 0, 0, 0, 1, &wuse, 1), -EBUSY);
+    check("t1 failed recursive setattr leaves /a writable",
+          (lr_mnt_flags_at(&tm, "/a") & LR_MF_RDONLY) == 0 ? "yes" : "no", "yes");
+    checki("t1 recursive setattr rdonly succeeds without writers",
+           lr_mnt_setattr(&tm, "/a", LR_MF_RDONLY, 0, 0, 0, 0, 1, NULL, 0), 0);
+    check("t1 both /a and /a/sub are now rdonly",
+          ((lr_mnt_flags_at(&tm, "/a") & LR_MF_RDONLY) && (lr_mnt_flags_at(&tm, "/a/sub") & LR_MF_RDONLY)) ? "yes" : "no", "yes");
+
+    /* Cross-userns clone gets fresh uniq_id and locks RDONLY */
+    int uerr = 0;
+    lr_userns_t *uns = lr_userns_new(NULL, 0, 0, 1, &uerr);
+    lr_mntns_t *cns = lr_mntns_clone(&tm, uns);
+    check("t1 cloned namespace assigns fresh uniq_ids",
+          cns && cns->mnt.root_uniq_id != ruid && cns->mnt.info[0].uniq_id != tm.info[ia].uniq_id ? "yes" : "no", "yes");
+    checki("t1 clearing locked RDONLY in child userns returns EPERM",
+           lr_mnt_setattr(&cns->mnt, "/a", 0, LR_MF_RDONLY, 0, 0, 0, 0, NULL, 0), -EPERM);
+    lr_mntns_unref(cns);
+    lr_userns_unref(uns);
+
+    /* Detached tree clone, setattr, normal attach, and beneath attach */
+    int cerr = 0;
+    lr_mnt_tree_t *tr = lr_mnt_tree_clone(&tm, "/a", "/ha", 1, 1, &cerr);
+    check("t1 detached tree clone captured /a and /a/sub", tr && tr->n == 2 ? "yes" : "no", "yes");
+    checki("t1 detached tree setattr clears RDONLY recursively",
+           lr_mnt_tree_setattr(tr, LR_MF_NOEXEC, LR_MF_RDONLY, 1, LR_MF_NOATIME, 0, 1), 0);
+    checki("t1 attach detached tree normally at /b", lr_mnt_tree_attach(&tm, tr, "/b", 1, 0), 0);
+    lr_mnt_tree_free(tr);
+    check("t1 /b is rw+noexec+noatime",
+          (lr_mnt_flags_at(&tm, "/b") & (LR_MF_RDONLY | LR_MF_NOEXEC | LR_MF_NOATIME)) == (LR_MF_NOEXEC | LR_MF_NOATIME) ? "yes" : "no", "yes");
+
+    lr_mntopt_t o_under = { NULL, LR_MF_NODEV, "tmpfs", "underfs", NULL, 12, {0, 0, 0} };
+    lr_mnt_tree_t *utr = lr_mnt_tree_new_single("/hunder", LR_MNT_BIND, &o_under, 1);
+    long top_before = lr_mnt_top(&tm, "/b");
+    unsigned id_before = top_before >= 0 ? tm.info[top_before].id : 0;
+    checki("t1 attach beneath /b succeeds", lr_mnt_tree_attach(&tm, utr, "/b", 1, 1), 0);
+    lr_mnt_tree_free(utr);
+    long top_after = lr_mnt_top(&tm, "/b");
+    check("t1 beneath keeps original mount on top and reparents it",
+          top_after >= 0 && tm.info[top_after].id == id_before &&
+              tm.info[top_after].parent != 0 && tm.info[top_after].parent != tm.info[ia].parent ? "yes" : "no", "yes");
+
+    /* listmount: LSMT_ROOT, specific parent, pagination, reverse */
+    const uint64_t LSMT_ROOT_ = 0xffffffffffffffffULL;
+    uint64_t list[16];
+    ssize_t nl = lr_mnt_list(&tm, "/", LSMT_ROOT_, 0, 0, list, 16);
+    check("t1 listmount(LSMT_ROOT) includes root and visible mounts", nl >= 5 && list[0] == ruid ? "yes" : "no", "yes");
+    uint64_t page1[2], page2[2];
+    ssize_t p1 = lr_mnt_list(&tm, "/", LSMT_ROOT_, 0, 0, page1, 2);
+    ssize_t p2 = lr_mnt_list(&tm, "/", LSMT_ROOT_, page1[1], 0, page2, 2);
+    check("t1 listmount pagination advances past last_id",
+          p1 == 2 && p2 == 2 && page2[0] > page1[1] && page1[0] == list[0] && page2[0] == list[2] ? "yes" : "no", "yes");
+    uint64_t rev[16];
+    ssize_t nr = lr_mnt_list(&tm, "/", LSMT_ROOT_, 0, 1, rev, 16);
+    check("t1 listmount reverse matches reversed order",
+          nr == nl && rev[0] == list[nl - 1] && rev[nl - 1] == list[0] ? "yes" : "no", "yes");
+    lr_mnt_cover_uniq(&tm, "/a", &u2, NULL);
+    ssize_t nc = lr_mnt_list(&tm, "/", u2, 0, 0, list, 16);
+    lr_mnt_cover_uniq(&tm, "/a/sub", &u3, NULL);
+    check("t1 listmount(/a) returns child /a/sub excluding /a", nc == 1 && list[0] == u3 ? "yes" : "no", "yes");
+
+    /* statmount: fields + ENOENT on LSMT_ROOT / unknown / outside view_root */
+    lr_mnt_stat_t st;
+    checki("t1 statmount(LSMT_ROOT) returns -ENOENT", lr_mnt_stat(&tm, "/", LSMT_ROOT_, &st), -ENOENT);
+    checki("t1 statmount(unknown) returns -ENOENT", lr_mnt_stat(&tm, "/", 9999999ULL, &st), -ENOENT);
+    checki("t1 statmount(/a/sub)", lr_mnt_stat(&tm, "/", u3, &st), 0);
+    check("t1 statmount(/a/sub) fields match",
+          !strcmp(st.mnt_point, "/a/sub") && !strcmp(st.fstype, "tmpfs") &&
+              st.mnt_parent_id == u2 && (st.mnt_attr & 1u) != 0 && st.sb_magic == 0x01021994ULL ? "yes" : "no", "yes");
+    checki("t1 statmount(/a) outside /b view_root returns -ENOENT", lr_mnt_stat(&tm, "/b", u2, &st), -ENOENT);
+    lr_mnt_free(&tm);
   }
 
   lr_mnt_free(&m);

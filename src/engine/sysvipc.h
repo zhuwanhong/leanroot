@@ -56,5 +56,10 @@ int lr_sysvipc_stop(lr_tracer_t *t, lr_tracee_t *e, int event, int sig);
 /* fork / vfork / clone 事件（flags：clone 的标志，看 CLONE_SYSVSEM）、这条线程没了（删之前调） */
 void lr_sysvipc_fork(lr_tracer_t *t, lr_tracee_t *parent, lr_tracee_t *child, unsigned long flags);
 void lr_sysvipc_gone(lr_tracer_t *t, lr_tracee_t *e);
+void lr_sysvipc_leave(lr_tracer_t *t, lr_tracee_t *e);
+
+/* Sidecar IPC daemon wakeup polling helpers. */
+int lr_sysvipc_remote_waiters(const lr_tracer_t *t);
+void lr_sysvipc_poll_remote(lr_tracer_t *t);
 
 #endif

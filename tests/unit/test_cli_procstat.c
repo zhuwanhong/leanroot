@@ -83,7 +83,26 @@ static void test_cli(void) {
   c = parse("-r /r /bin/true", err, sizeof err);
   ok(c && c->verbose == -1 && c->kernel_release == NULL && c->fake_root == 0, "都没给：-v 是「没给」、不换内核版本、不假身份");
   lr_cli_free(c);
-  ok(parse("-q qemu-arm -r /r /bin/true", err, sizeof err) == NULL && strstr(err, "unrecognized"), "-q（要另一种 CPU 的模拟器）：不认、照实报");
+  c = parse("-q qemu-arm -r /r /bin/true", err, sizeof err);
+  ok(c != NULL && c->qemu && strcmp(c->qemu, "qemu-arm") == 0, "-q stores emulator command");
+  lr_cli_free(c);
+  c = parse("--qemu=/usr/bin/qemu-aarch64 -r /r /bin/true", err, sizeof err);
+  ok(c != NULL && c->qemu && strcmp(c->qemu, "/usr/bin/qemu-aarch64") == 0, "--qemu= stores emulator command");
+  lr_cli_free(c);
+  {
+    char *qav[] = { "leanroot", "-q", "", "-r", "/r", "/bin/true" };
+    ok(lr_cli_parse(6, qav, err, sizeof err) == NULL, "-q empty string rejected");
+  }
+  c = parse("--ipc-socket /tmp/lr.sock -r /r /bin/true", err, sizeof err);
+  ok(c != NULL && c->ipc_socket && strcmp(c->ipc_socket, "/tmp/lr.sock") == 0, "--ipc-socket stores socket path");
+  lr_cli_free(c);
+  c = parse("--ipc-socket=/tmp/lr2.sock -r /r /bin/true", err, sizeof err);
+  ok(c != NULL && c->ipc_socket && strcmp(c->ipc_socket, "/tmp/lr2.sock") == 0, "--ipc-socket= stores socket path");
+  lr_cli_free(c);
+  {
+    char *iav[] = { "leanroot", "--ipc-socket", "", "-r", "/r", "/bin/true" };
+    ok(lr_cli_parse(6, iav, err, sizeof err) == NULL, "--ipc-socket empty string rejected");
+  }
 
   /* 边界 */
   c = parse("-r /x -b host: /bin/sh", err, sizeof err);
@@ -103,6 +122,46 @@ static void test_cli(void) {
   lr_cli_free(c);
   c = parse("-r /x -z /bin/sh", err, sizeof err);
   ok(c == NULL, "不认识的开关报错");
+  lr_cli_free(c);
+
+  /* Read-only/read-write bind options and system bind preset flags. */
+  c = parse("-r /x -b /src:/dst:ro -b /same::ro -b /rwsrc:/rwdst:rw -b /f:/proc/mounts:ro! -b /g:/etc/hosts!:ro /bin/sh", err, sizeof err);
+  ok(c != NULL && c->nbind == 5, "parse :ro/:rw bind option variants");
+  if (c && c->nbind == 5) {
+    ok_str("bind0 host", c->binds[0].host, "/src");
+    ok_str("bind0 guest", c->binds[0].guest, "/dst");
+    ok(c->binds[0].readonly == 1 && c->binds[0].no_deref == 0, "bind0 :ro");
+    ok_str("bind1 host", c->binds[1].host, "/same");
+    ok_str("bind1 guest", c->binds[1].guest, "/same");
+    ok(c->binds[1].readonly == 1, "bind1 ::ro uses host as guest");
+    ok_str("bind2 guest", c->binds[2].guest, "/rwdst");
+    ok(c->binds[2].readonly == 0, "bind2 :rw");
+    ok_str("bind3 guest", c->binds[3].guest, "/proc/mounts");
+    ok(c->binds[3].readonly == 1 && c->binds[3].no_deref == 1, "bind3 :ro!");
+    ok_str("bind4 guest", c->binds[4].guest, "/etc/hosts");
+    ok(c->binds[4].readonly == 1 && c->binds[4].no_deref == 1, "bind4 !:ro");
+  }
+  lr_cli_free(c);
+
+  ok(parse("-r /x -b /src:/dst:bogus /bin/sh", err, sizeof err) == NULL && strstr(err, "unrecognized bind option"),
+     "invalid bind option rejected");
+  ok(parse("-r /x -b /src:/dst: /bin/sh", err, sizeof err) == NULL && strstr(err, "unrecognized bind option"),
+     "empty bind option rejected");
+
+  c = parse("-s -r /x -b /custom:/proc /bin/sh", err, sizeof err);
+  ok(c != NULL && c->nbind == 4, "-s adds /dev, /proc, /sys before later -b override");
+  if (c && c->nbind == 4) {
+    ok_str("-s bind0", c->binds[0].guest, "/dev");
+    ok_str("-s bind1", c->binds[1].guest, "/proc");
+    ok_str("-s bind2", c->binds[2].guest, "/sys");
+    ok_str("-s bind3 override", c->binds[3].host, "/custom");
+  }
+  lr_cli_free(c);
+
+  c = parse("--system-binds -r /x /bin/sh", err, sizeof err);
+  ok(c != NULL && c->nbind == 3 && strcmp(c->binds[0].guest, "/dev") == 0 &&
+     strcmp(c->binds[1].guest, "/proc") == 0 && strcmp(c->binds[2].guest, "/sys") == 0,
+     "--system-binds adds /dev, /proc, /sys");
   lr_cli_free(c);
 }
 

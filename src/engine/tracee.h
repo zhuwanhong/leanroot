@@ -58,6 +58,15 @@ typedef struct lr_tracee {
   char *guest_exe;     /* 当前 guest 程序的宿主真实路径（/proc/self/exe 要报它） */
   char *guest_cmdline; /* guest 的 argv 拼成 NUL 分隔串（/proc/self/cmdline 要报它） */
   size_t guest_cmdline_len; /* 它的字节数（每一段带着自己的 NUL）。不能 strlen：中间就是 NUL —— 原来就这么量的，cmdline 只报得出 argv[0] */
+  unsigned char *guest_auxv; /* Captured guest auxiliary vector for /proc/<pid>/auxv. */
+  size_t guest_auxv_len;
+  unsigned long guest_entry; /* Guest ELF/interpreter entry point from LEANROOT_ENTER. */
+  unsigned long guest_sp;    /* Guest initial stack pointer from LEANROOT_ENTER. */
+  struct lr_gptrace *gp;     /* Guest nested ptrace state (gptrace.h). */
+  struct lr_gp_wait *gp_wait;/* Blocked guest wait4/waitid state (gptrace.h). */
+  int gp_enter_exec;         /* 1 = pending exec after PTRACE_EVENT_EXEC; 2 = waiting for LEANROOT_ENTER exit. */
+  int gp_wait_echild_zero;   /* Rewrite -ECHILD to 0 on WNOHANG wait pass-through. */
+  int gp_wait_is_id;         /* 1 = waitid, 0 = wait4 for gp_wait_echild_zero. */
   int rl_is_exe;       /* 这次 readlink(at) 读的是 /proc/self/exe 或 /proc/<pid>/exe */
   int rl_is_cwd;       /* 这次 readlink(at) 读的是 /proc/self/cwd 或 /proc/<pid>/cwd */
   pid_t rl_pid;        /* 上面那两样读的是哪个进程的（/proc/self = 自己；/proc/<pid> = 那个 pid） */
@@ -122,6 +131,8 @@ typedef struct lr_tracee {
   int net_op;                     /* 出口要办的那一件（syscalls.c 的 NOP_*；0 = 没有） */
   int net_dom, net_type, net_any, net_hole, net_local;
   uint32_t net_src; /* connect / sendto 入口照路由挑的来源地址（本机 127.x 的是 0） */
+  uint8_t net_src6[16];
+  int net_src_fam;
   unsigned long net_ino;
   unsigned short net_gport, net_hport;
   unsigned char net_gsa[28];       /* bind / connect 入口：客体给的地址（原样）、长度、SO_REUSEADDR / SO_REUSEPORT、v6 的「任意」收不收 v4、绑的人的 uid */
@@ -148,9 +159,15 @@ typedef struct lr_tracee {
   int op_kind;
   char *stat_host;       /* stat 族：问的那个东西的宿主路径 —— 有模拟的 tmpfs 挂着（出口换设备号）、-0（出口报记下的属主）时记 */
   int stat_follow;       /* 上面那个宿主路径最后一段跟不跟链接（stat 跟、lstat 不跟；描述符的是 /proc/<pid>/fd/<n>、跟） */
+  char *st_mnt_sess;     /* Session path for statx STATX_MNT_ID / STATX_MNT_ID_UNIQUE. */
   char *own_new;         /* 这一下要新建的东西的宿主路径（open O_CREAT 时原来没有、mkdir、mknod、symlink、bind）：出口成了记成建的那个的 */
+  uint32_t own_create_mode;
+  int own_has_mode;
   unsigned long long own_gone_dev, own_gone_ino; /* 要删掉的那个是内存那张表里记着的（最后一个名字）：出口成了作废 */
   int own_gone;
+  char *acl_chmod_host;
+  int acl_chmod_follow;
+  uint32_t acl_chmod_mode;
   unsigned long statfs_buf; /* statfs / fstatfs 的 buf（出口把模拟的 tmpfs 里的报成 tmpfs） */
   unsigned long sa_buf;  /* getsockname / getpeername 的 sockaddr 地址（入口存，出口把宿主路径换回 guest） */
   unsigned long sa_lenp; /* 上面对应的 addrlen 地址 */
@@ -198,6 +215,7 @@ typedef struct lr_tracee {
   struct lr_shm_op *shm_op; /* 正在替它执行的 shmat / shmdt（sysvshm.h；NULL = 从没有过） */
   struct lr_ipc_op *ipc_op; /* System V 信号量 / 消息队列：这条线程手上的那一条（等着的、或者纯 ptrace 下还没到出口的；sysvipc.h） */
   struct lr_sem_undos *sem_undos; /* SEM_UNDO 的账（semtab.h）：共用 CLONE_SYSVSEM 的线程一份，fork 出来的是空的，最后一个放手时加回去 */
+  void *remote_sem_undo;          /* Shared SEM_UNDO handle when connected to IPC daemon. */
   lr_creds_t cred;       /* 假 root（-0）下这条线程的假身份（creds.h）：fork / clone 拷父的，execve 成功时保存的跟着有效的走 */
   lr_fcaps_t exec_fc;    /* execve 入口看见的那个程序的文件能力（security.capability）：exec 成了那一停照它重算能力 */
   int exec_fc_set;

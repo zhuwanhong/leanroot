@@ -72,12 +72,17 @@ void lr_tracee_del(lr_tracees_t *t, pid_t pid) {
       free(dead->mm_cap);
       free(dead->guest_exe);
       free(dead->guest_cmdline);
+      free(dead->guest_auxv);
+      free(dead->gp);
+      free(dead->gp_wait);
       free(dead->l2s_open_host);
       free(dead->l2s_open_target);
       lr_fsroot_unref(dead->fs);
       lr_mntns_unref(dead->ns);
       free(dead->stat_host);
+      free(dead->st_mnt_sess);
       free(dead->own_new);
+      free(dead->acl_chmod_host);
       free(dead->op_guest);
       free(dead->cwd_guest);
       free(dead->chdir_guest);

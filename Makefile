@@ -26,6 +26,9 @@ UNIT_TESTS := \
 	build/test_rtnl \
 	build/test_unixsock \
 	build/test_procfd \
+	build/test_qemu \
+	build/test_ipcd \
+	build/test_gptrace \
 	build/test_api
 
 .PHONY: all core test clean
@@ -100,6 +103,18 @@ build/test_unixsock: tests/unit/test_unixsock.c src/engine/unixsock.c src/engine
 build/test_procfd: tests/unit/test_procfd.c src/engine/procfd.c
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(WARN) $(INC) -o $@ tests/unit/test_procfd.c src/engine/procfd.c
+
+build/test_qemu: tests/unit/test_qemu.c src/engine/qemu.c
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(WARN) $(INC) -o $@ tests/unit/test_qemu.c src/engine/qemu.c
+
+build/test_ipcd: tests/unit/test_ipcd.c src/engine/ipcd.c src/core/shmtab.c src/core/semtab.c src/core/msgtab.c src/core/creds.c src/core/userns.c
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(WARN) $(INC) -o $@ tests/unit/test_ipcd.c src/engine/ipcd.c src/core/shmtab.c src/core/semtab.c src/core/msgtab.c src/core/creds.c src/core/userns.c
+
+build/test_gptrace: tests/unit/test_gptrace.c build/libleanroot.a
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(WARN) $(INC) -o $@ tests/unit/test_gptrace.c build/libleanroot.a
 
 build/test_api: tests/unit/test_api.c build/libleanroot.a
 	@mkdir -p build

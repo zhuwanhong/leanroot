@@ -15,6 +15,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "ipcd.h"
 #include "ptrace.h"
 #include "leanroot/core/shmtab.h"
 #include "leanroot/core/userns.h"
@@ -175,9 +176,12 @@ static int att_add(lr_shm_mm_t *m, lr_shm_att_t a) {
 
 /* 摘掉第 i 条（计数 −1，标了删除又没人挂着的段当场删） */
 static void att_drop(lr_tracer_t *t, lr_shm_mm_t *m, size_t i, pid_t pid) {
-  (void)t;
   lr_shm_att_t a = m->att[i];
   m->att[i] = m->att[--m->n];
+  if (a.remote) {
+    if (t->ipcd) lr_ipcd_shm_detach(t->ipcd, a.remote_att_id, pid);
+    return;
+  }
   lr_shm_detached(a.tab, a.id, pid, now_s());
   lr_nsobj_unref(a.ns); /* 最后一个引用：那个命名空间的表一起放 */
 }
@@ -228,8 +232,13 @@ static void reconcile(lr_tracer_t *t) {
     fclose(f);
     if (lines && nl) {
       for (size_t i = 0; i < m->n;) {
-        lr_shm_seg_t *s = lr_shm_find(m->att[i].tab, m->att[i].id, NULL);
-        unsigned long want = s && s->backing ? (unsigned long)((backing_t *)s->backing)->ino : 0;
+        unsigned long want = 0;
+        if (m->att[i].remote) {
+          want = (unsigned long)m->att[i].remote_ino;
+        } else {
+          lr_shm_seg_t *s = lr_shm_find(m->att[i].tab, m->att[i].id, NULL);
+          want = s && s->backing ? (unsigned long)((backing_t *)s->backing)->ino : 0;
+        }
         int found = 0;
         for (size_t k = 0; k < nl && !found; k++) found = lines[k].start == m->att[i].start && lines[k].ino == want;
         if (!found) att_drop(t, m, i, 0);
@@ -254,6 +263,14 @@ void lr_sysvshm_fork(lr_tracer_t *t, lr_tracee_t *parent, lr_tracee_t *child, un
   child->shm_mm = cm;
   for (size_t i = 0; cm && i < pm->n; i++) {
     lr_shm_att_t a = pm->att[i];
+    if (a.remote) {
+      uint64_t new_att = 0;
+      if (t->ipcd && lr_ipcd_shm_fork(t->ipcd, a.remote_att_id, &new_att) == 0) {
+        a.remote_att_id = new_att;
+        if (att_add(cm, a) != 0) lr_ipcd_shm_detach(t->ipcd, new_att, 0);
+      }
+      continue;
+    }
     if (!lr_shm_find(a.tab, a.id, NULL)) continue;
     a.ns = lr_nsobj_ref(a.ns);
     if (att_add(cm, a) == 0) lr_shm_forked(a.tab, a.id);
@@ -278,6 +295,7 @@ void lr_sysvshm_gone(lr_tracer_t *t, lr_tracee_t *e) {
       }
   mm_unref(t, m);
   e->shm_mm = NULL;
+  if (e->shm_op) free(e->shm_op->remote_path);
   free(e->shm_op);
   e->shm_op = NULL;
 }
@@ -313,6 +331,8 @@ static int finish(lr_tracer_t *t, lr_tracee_t *e, long result) {
   lr_setregs(e->pid, &r);
   op->state = LR_SHMOP_IDLE;
   e->in_syscall = 0;
+  free(op->remote_path);
+  op->remote_path = NULL;
   if (op->deferred) {
     pid_t tg = lr_tgid_of(e->pid);
     for (int s = 1; s <= 64; s++)
@@ -326,12 +346,21 @@ static int finish(lr_tracer_t *t, lr_tracee_t *e, long result) {
 
 static void start_shmat(lr_tracer_t *t, lr_tracee_t *e) {
   lr_shm_op_t *op = e->shm_op;
-  lr_shm_seg_t *s = lr_shm_find(op->tab, op->id, NULL);
-  if (!s) { /* 接管和开始之间（纯 ptrace 下隔了一个 getpid）被删了 */
-    finish(t, e, -EIDRM);
-    return;
+  const char *path = NULL;
+  if (op->remote) {
+    path = op->remote_path;
+    if (!path) {
+      finish(t, e, -EIDRM);
+      return;
+    }
+  } else {
+    lr_shm_seg_t *s = lr_shm_find(op->tab, op->id, NULL);
+    if (!s) { /* 接管和开始之间（纯 ptrace 下隔了一个 getpid）被删了 */
+      finish(t, e, -EIDRM);
+      return;
+    }
+    path = ((backing_t *)s->backing)->path;
   }
-  const char *path = ((backing_t *)s->backing)->path;
   lr_tracee_scratch_begin(e);
   op->scratch = lr_tracee_scratch_put(e, path, strlen(path) + 1);
   if (!op->scratch) {
@@ -374,16 +403,31 @@ static int step_done(lr_tracer_t *t, lr_tracee_t *e, long rc) {
             if (m->att[i].start >= v && m->att[i].start + m->att[i].len <= v + op->len) att_drop(t, m, i, 0);
             else i++;
         }
-        if (!m || att_add(m, (lr_shm_att_t){v, op->len, op->id, op->tab, lr_nsobj_ref(op->ns)}) != 0) {
-          if (m) lr_nsobj_unref(op->ns);
-          op->result = -ENOMEM;
-          op->mapped = v;
-          op->step = STEP_UNMAP_BAD;
-          inject(e, __NR_munmap, v, op->len, 0, 0, 0, 0);
-          return -1;
+        if (op->remote) {
+          uint64_t att_id = 0;
+          long arc = t->ipcd ? lr_ipcd_shm_attach(t->ipcd, op->id, lr_tgid_of(e->pid), &att_id) : -EIO;
+          if (!m || arc != 0 ||
+              att_add(m, (lr_shm_att_t){v, op->len, op->id, NULL, NULL, 1, att_id, op->remote_ino}) != 0) {
+            if (arc == 0 && t->ipcd) lr_ipcd_shm_detach(t->ipcd, att_id, 0);
+            op->result = arc ? arc : -ENOMEM;
+            op->mapped = v;
+            op->step = STEP_UNMAP_BAD;
+            inject(e, __NR_munmap, v, op->len, 0, 0, 0, 0);
+            return -1;
+          }
+          op->result = (long)v;
+        } else {
+          if (!m || att_add(m, (lr_shm_att_t){v, op->len, op->id, op->tab, lr_nsobj_ref(op->ns), 0, 0, 0}) != 0) {
+            if (m) lr_nsobj_unref(op->ns);
+            op->result = -ENOMEM;
+            op->mapped = v;
+            op->step = STEP_UNMAP_BAD;
+            inject(e, __NR_munmap, v, op->len, 0, 0, 0, 0);
+            return -1;
+          }
+          lr_shm_attached(op->tab, op->id, lr_tgid_of(e->pid), now_s());
+          op->result = (long)v;
         }
-        lr_shm_attached(op->tab, op->id, lr_tgid_of(e->pid), now_s());
-        op->result = (long)v;
       }
       op->step = STEP_CLOSE;
       inject(e, __NR_close, (unsigned long)op->fd, 0, 0, 0, 0, 0);
@@ -419,6 +463,7 @@ int lr_sysvshm_take(lr_tracer_t *t, lr_tracee_t *e, const lr_regs_t *r, int at_e
      （写这段的时候它拿 -1 当「没有」，而 -EPERM 正好是 -1：非属主 IPC_RMID 就该回它。那个记号 2026-11-19 换掉了，tracee.h 的 LR_NO_PENDING；
      这条路照旧自己管结果） */
   if (!e->shm_op && !(e->shm_op = calloc(1, sizeof *e->shm_op))) return 0;
+  free(e->shm_op->remote_path);
   memset(e->shm_op, 0, sizeof *e->shm_op);
   e->shm_op->orig = *r;
   e->shm_op->kind = KIND_RESULT;
@@ -430,25 +475,31 @@ int lr_sysvshm_take(lr_tracer_t *t, lr_tracee_t *e, const lr_regs_t *r, int at_e
 static int take(lr_tracer_t *t, lr_tracee_t *e, const lr_regs_t *r, int at_entry, long *ret) {
   unsigned long nr = lr_syscall(r);
   const lr_creds_t *c = &e->cred;
-  if (ensure_dir(t) != 0) {
+  const int use_remote = (t->ipcd != NULL && !e->ipc);
+  if (!use_remote && ensure_dir(t) != 0) {
     *ret = -ENOMEM;
     return 0;
   }
   if (nr == __NR_shmget) {
-    *ret = lr_shm_get(lr_shm_tab_of(t, e), c, lr_tgid_of(e->pid), (int32_t)lr_arg(r, 0), (uint64_t)lr_arg(r, 1), (int)lr_arg(r, 2), now_s());
+    *ret = use_remote
+               ? lr_ipcd_shm_get(t->ipcd, c, lr_tgid_of(e->pid), (int32_t)lr_arg(r, 0), (uint64_t)lr_arg(r, 1), (int)lr_arg(r, 2))
+               : lr_shm_get(lr_shm_tab_of(t, e), c, lr_tgid_of(e->pid), (int32_t)lr_arg(r, 0), (uint64_t)lr_arg(r, 1), (int)lr_arg(r, 2), now_s());
     return 0;
   }
   if (nr == __NR_shmctl) {
     int cmd = (int)lr_arg(r, 1) & ~L_IPC_64;
     unsigned long buf = lr_arg(r, 2);
     uint8_t io[LR_SHMDS_SIZE];
+    memset(io, 0, sizeof io);
     size_t in = lr_shm_ctl_in(cmd), out = 0;
     if (in && lr_read_mem(e->pid, buf, io, in) != 0) {
       *ret = -EFAULT;
       return 0;
     }
     reconcile(t);
-    long rc = lr_shm_ctl(lr_shm_tab_of(t, e), c, (int)lr_arg(r, 0), cmd, io, &out, now_s());
+    long rc = use_remote
+                  ? lr_ipcd_shm_ctl(t->ipcd, c, (int)lr_arg(r, 0), cmd, io, &out)
+                  : lr_shm_ctl(lr_shm_tab_of(t, e), c, (int)lr_arg(r, 0), cmd, io, &out, now_s());
     if (rc >= 0 && out && lr_write_mem(e->pid, buf, io, out) != 0) rc = -EFAULT;
     *ret = rc;
     return 0;
@@ -458,6 +509,7 @@ static int take(lr_tracer_t *t, lr_tracee_t *e, const lr_regs_t *r, int at_entry
     return 0;
   }
   lr_shm_op_t *op = e->shm_op;
+  free(op->remote_path);
   memset(op, 0, sizeof *op);
   op->orig = *r;
   op->fd = -1;
@@ -476,15 +528,36 @@ static int take(lr_tracer_t *t, lr_tracee_t *e, const lr_regs_t *r, int at_entry
     att_drop(t, m, i, lr_tgid_of(e->pid)); /* 账先摘：映射马上就拆 */
   } else { /* shmat */
     uint64_t addr = lr_arg(r, 1), len = 0;
-    lr_shm_seg_t *s = NULL;
-    long rc = lr_shm_at_check(lr_shm_tab_of(t, e), c, (int)lr_arg(r, 0), (int)lr_arg(r, 2), &addr, &s, &len);
-    if (rc) {
-      *ret = rc;
-      return 0;
+    if (use_remote) {
+      char rpath[PATH_MAX];
+      long rc = lr_ipcd_shm_at_check(t->ipcd, c, (int)lr_arg(r, 0), (int)lr_arg(r, 2), &addr, &len, rpath, sizeof rpath);
+      if (rc) {
+        *ret = rc;
+        return 0;
+      }
+      struct stat st;
+      if (stat(rpath, &st) != 0) {
+        *ret = -EIDRM;
+        return 0;
+      }
+      op->remote = 1;
+      op->remote_path = strdup(rpath);
+      op->remote_ino = st.st_ino;
+      if (!op->remote_path) {
+        *ret = -ENOMEM;
+        return 0;
+      }
+    } else {
+      lr_shm_seg_t *s = NULL;
+      long rc = lr_shm_at_check(lr_shm_tab_of(t, e), c, (int)lr_arg(r, 0), (int)lr_arg(r, 2), &addr, &s, &len);
+      if (rc) {
+        *ret = rc;
+        return 0;
+      }
+      op->tab = lr_shm_tab_of(t, e);
+      op->ns = e->ipc; /* 挂上的时候拿引用（op 活不过这个 tracee，它手上那个引用够用） */
     }
     op->kind = KIND_AT;
-    op->tab = lr_shm_tab_of(t, e);
-    op->ns = e->ipc; /* 挂上的时候拿引用（op 活不过这个 tracee，它手上那个引用够用） */
     op->id = (int)lr_arg(r, 0);
     op->flg = (int)lr_arg(r, 2);
     op->addr = addr;

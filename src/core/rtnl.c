@@ -97,7 +97,7 @@ enum {
   IFF_LOOPBACK_ = 8,
   IFF_LOWER_UP_ = 0x10000,
 };
-enum { IFLA_ADDRESS_ = 1, IFLA_BROADCAST_ = 2, IFLA_IFNAME_ = 3, IFLA_MTU_ = 4, IFLA_STATS_ = 7, IFLA_QDISC_ = 6, IFLA_MAP_ = 14, IFLA_TXQLEN_ = 13,
+enum { IFLA_ADDRESS_ = 1, IFLA_BROADCAST_ = 2, IFLA_IFNAME_ = 3, IFLA_MTU_ = 4, IFLA_STATS_ = 7, IFLA_QDISC_ = 6, IFLA_MASTER_ = 10, IFLA_MAP_ = 14, IFLA_TXQLEN_ = 13,
        IFLA_OPERSTATE_ = 16, IFLA_LINKMODE_ = 17, IFLA_LINKINFO_ = 18, IFLA_STATS64_ = 23, IFLA_GROUP_ = 27, IFLA_EXT_MASK_ = 29, IFLA_PROMISCUITY_ = 30,
        IFLA_NUM_TX_QUEUES_ = 31, IFLA_NUM_RX_QUEUES_ = 32, IFLA_CARRIER_ = 33, IFLA_CARRIER_CHANGES_ = 35, IFLA_PROTO_DOWN_ = 39, IFLA_GSO_MAX_SEGS_ = 40,
        IFLA_GSO_MAX_SIZE_ = 41, IFLA_XDP_ = 43, IFLA_CARRIER_UP_COUNT_ = 47, IFLA_CARRIER_DOWN_COUNT_ = 48, IFLA_MIN_MTU_ = 50, IFLA_MAX_MTU_ = 51,
@@ -503,8 +503,12 @@ static void put_link_t(nb_t *b, const lr_netif_t *f, int type, int flags, uint32
   }
   nb_str(b, IFLA_IFNAME_, f->name);
   nb_u32(b, IFLA_TXQLEN_, (uint32_t)f->txq);
-  /* veth 起着没载波（对面没起来）：LOWERLAYERDOWN（内核 rfc2863_policy：iflink 不是它自己的） */
-  nb_u8(b, IFLA_OPERSTATE_, !if_up(f) ? 2 /* DOWN */ : lo ? 0 /* UNKNOWN */ : (f->veth && !lower) ? 3 /* LOWERLAYERDOWN */ : 6 /* UP */);
+  const uint8_t oper = !if_up(f) ? 2 /* DOWN */
+                       : (lo || f->veth == LR_IFK_DUMMY) ? 0 /* UNKNOWN */
+                       : (f->veth == LR_IFK_VETH && !lower) ? 3 /* LOWERLAYERDOWN */
+                       : (f->veth == LR_IFK_BRIDGE && !lower) ? 2 /* DOWN */
+                       : 6 /* UP */;
+  nb_u8(b, IFLA_OPERSTATE_, oper);
   nb_u8(b, IFLA_LINKMODE_, 0);
   nb_u32(b, IFLA_MTU_, (uint32_t)f->mtu);
   nb_u32(b, IFLA_MIN_MTU_, lo ? 0 : 68);
@@ -518,10 +522,11 @@ static void put_link_t(nb_t *b, const lr_netif_t *f, int type, int flags, uint32
   nb_u32(b, IFLA_GRO_MAX_SIZE_, 65536);
   nb_u32(b, IFLA_GSO_IPV4_MAX_SIZE_, 65536);
   nb_u32(b, IFLA_GRO_IPV4_MAX_SIZE_, 65536);
-  nb_u32(b, IFLA_TSO_MAX_SIZE_, (lo || f->veth) ? 524280 : 65536);
+  nb_u32(b, IFLA_TSO_MAX_SIZE_, (lo || f->veth == LR_IFK_VETH) ? 524280 : 65536);
   nb_u32(b, IFLA_TSO_MAX_SEGS_, 65535);
   nb_u32(b, IFLA_NUM_RX_QUEUES_, 1);
-  if (f->veth && f->link) nb_u32(b, IFLA_LINK_, (uint32_t)f->link);
+  if (f->veth == LR_IFK_VETH && f->link) nb_u32(b, IFLA_LINK_, (uint32_t)f->link);
+  if (f->master > 0) nb_u32(b, IFLA_MASTER_, (uint32_t)f->master);
   nb_u8(b, IFLA_CARRIER_, f->veth ? (uint8_t)lower : 1);
   nb_u32(b, IFLA_CARRIER_CHANGES_, 0);
   nb_u32(b, IFLA_CARRIER_UP_COUNT_, 0);
@@ -532,13 +537,20 @@ static void put_link_t(nb_t *b, const lr_netif_t *f, int type, int flags, uint32
   nb_attr(b, IFLA_BROADCAST_, lo ? zero6 : bcast, 6);
   put_stats(b, f);
   {
-    const uint8_t xdp[8] = {5, 0, 2, 0, 0, 0, 0, 0}; /* IFLA_XDP_ATTACHED = 0（XDP_ATTACHED_NONE） */
+    const uint8_t xdp[8] = {5, 0, 2, 0, 0, 0, 0, 0}; /* IFLA_XDP_ATTACHED = 0 (XDP_ATTACHED_NONE) */
     nb_attr(b, IFLA_XDP_, xdp, sizeof xdp);
   }
-  if (f->veth) { /* IFLA_LINKINFO { IFLA_INFO_KIND "veth" }（veth 没有 INFO_DATA 可报）、对面在别的命名空间的：IFLA_LINK_NETNSID */
-    const uint8_t li[12] = {9, 0, IFLA_INFO_KIND_, 0, 'v', 'e', 't', 'h', 0, 0, 0, 0};
-    nb_attr(b, IFLA_LINKINFO_, li, sizeof li);
-    if (f->link_nsid >= 0) nb_u32(b, IFLA_LINK_NETNSID_, (uint32_t)f->link_nsid);
+  if (f->veth) {
+    const char *ks = f->veth == LR_IFK_DUMMY ? "dummy" : f->veth == LR_IFK_BRIDGE ? "bridge" : "veth";
+    const size_t kl = strlen(ks) + 1;
+    uint8_t li[32];
+    memset(li, 0, sizeof li);
+    const uint16_t al = (uint16_t)(4 + kl), at_k = IFLA_INFO_KIND_;
+    memcpy(li, &al, 2);
+    memcpy(li + 2, &at_k, 2);
+    memcpy(li + 4, ks, kl);
+    nb_attr(b, IFLA_LINKINFO_, li, al4(al));
+    if (f->veth == LR_IFK_VETH && f->link_nsid >= 0) nb_u32(b, IFLA_LINK_NETNSID_, (uint32_t)f->link_nsid);
   }
   nb_str(b, IFLA_QDISC_, f->veth ? (f->ever ? "noqueue" : "noop") : !if_ever(f) ? "noop" : lo ? "noqueue" : "fq_codel");
   nb_zero(b, IFLA_MAP_, 32);
@@ -591,6 +603,33 @@ static void put_nroute(nb_t *b, const lr_nroute_t *r, int type, int flags, uint3
   if (r->prefsrc) nb_ip4(b, RTA_PREFSRC_, r->prefsrc);
   if (r->gw) nb_ip4(b, RTA_GATEWAY_, r->gw);
   if (r->oif) nb_u32(b, RTA_OIF_, (uint32_t)r->oif);
+  nb_end(b, at);
+}
+static void put_naddr6(nb_t *b, const lr_naddr6_t *a, int type, int flags, uint32_t seq, uint32_t pid) {
+  const size_t at = nb_msg(b, type, flags, seq, pid);
+  uint8_t ifa[8] = {AF_INET6_, a->plen, a->flags, a->scope};
+  memcpy(ifa + 4, &a->ifindex, 4);
+  nb_raw(b, ifa, sizeof ifa);
+  nb_attr(b, IFA_ADDRESS_, a->addr, 16);
+  put_cacheinfo(b, a->stamp);
+  nb_u32(b, IFA_FLAGS_, a->flags);
+  if (a->proto) nb_u8(b, IFA_PROTO_, a->proto);
+  nb_end(b, at);
+}
+static void put_nroute6(nb_t *b, const lr_nroute6_t *r, int type, int flags, uint32_t seq, uint32_t pid) {
+  const size_t at = nb_msg(b, type, flags, seq, pid);
+  uint8_t rt[12] = {AF_INET6_, r->dlen, 0, 0, r->table, r->proto, r->scope, r->type};
+  const uint32_t rfl = r->flags;
+  memcpy(rt + 8, &rfl, 4);
+  nb_raw(b, rt, sizeof rt);
+  nb_u32(b, RTA_TABLE_, r->table);
+  if (r->dlen) nb_attr(b, RTA_DST_, r->dst, 16);
+  nb_u32(b, RTA_PRIORITY_, r->prio);
+  if (r->has_prefsrc) nb_attr(b, RTA_PREFSRC_, r->prefsrc, 16);
+  if (r->has_gw) nb_attr(b, RTA_GATEWAY_, r->gw, 16);
+  if (r->oif) nb_u32(b, RTA_OIF_, (uint32_t)r->oif);
+  nb_zero(b, RTA_CACHEINFO_, 32);
+  nb_u8(b, RTA_PREF_, 0);
   nb_end(b, at);
 }
 static const uint8_t V6LO[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
@@ -843,7 +882,16 @@ static long dump_addr(rq_t *q, int fam, const uint8_t *body, size_t bl, uint32_t
     put_addr4(&q->b, &q->live, f, NLM_F_MULTI_ | filt, seq, portid_of(q));
     any = 1;
   }
-  for (int i = 0; do6 && i < q->live.n; i++) {
+  if (do6 && q->s->ns) {
+    lr_naddr6_t a6[128];
+    const size_t n6 = lr_netcfg_addrs6(q->s->ns, a6, 128);
+    for (size_t i = 0; i < n6 && i < 128; i++) {
+      if (idx6 && a6[i].ifindex != idx6) continue;
+      put_naddr6(&q->b, &a6[i], RTM_NEWADDR_, NLM_F_MULTI_ | filt, seq, portid_of(q));
+      any = 1;
+    }
+  }
+  for (int i = 0; do6 && !q->s->ns && i < q->live.n; i++) {
     const lr_netif_t *f = &q->live.ifs[i];
     if (!has_v6lo(&q->live, f) || (idx6 && f->index != idx6)) continue;
     put_addr6lo(&q->b, &q->live, f, NLM_F_MULTI_ | filt, seq, portid_of(q));
@@ -882,10 +930,15 @@ static long dump_route(rq_t *q, int fam, const uint8_t *body, size_t bl, uint32_
       flush(q);
       return 0;
     }
-    /* 只要某一张表：最外面那一个 main（有网关的话）、local；别的网络命名空间里放过路由的那几张（—— lo 起来过才有 local，main 要自己加过） */
-    const int texists = q->s->ns ? lr_netcfg_table_exists(q->s->ns, table) : ((table == 255 && q->live.n && q->live.ifs[0].addr) || (table == 254 && q->live.gw));
+    const int texists = q->s->ns ? (fam == AF_INET6_ ? lr_netcfg_table6_exists(q->s->ns, table) : lr_netcfg_table_exists(q->s->ns, table))
+                                 : ((table == 255 && q->live.n && q->live.ifs[0].addr) || (table == 254 && q->live.gw));
     if (table && fam == AF_INET_ && !texists) {
       put_done(q, seq, filt, -LX_ENOENT, "ipv4: FIB table does not exist");
+      flush(q);
+      return 0;
+    }
+    if (table && fam == AF_INET6_ && q->s->ns && !texists) {
+      put_done(q, seq, filt, -LX_ENOENT, "ipv6: FIB table does not exist");
       flush(q);
       return 0;
     }
@@ -910,7 +963,16 @@ static long dump_route(rq_t *q, int fam, const uint8_t *body, size_t bl, uint32_
       put_route4(&q->b, &rs[i], NLM_F_MULTI_ | filt, seq, portid_of(q));
       any = 1;
     }
-    for (int i = 0; do6 && i < q->live.n; i++) {
+    if (do6 && q->s->ns) {
+      lr_nroute6_t r6[256];
+      const size_t nr6 = lr_netcfg_routes6(q->s->ns, r6, 256);
+      for (size_t i = 0; i < nr6 && i < 256; i++) {
+        if ((table && r6[i].table != table) || (oif && r6[i].oif != oif)) continue;
+        put_nroute6(&q->b, &r6[i], RTM_NEWROUTE_, NLM_F_MULTI_ | filt, seq, portid_of(q));
+        any = 1;
+      }
+    }
+    for (int i = 0; do6 && !q->s->ns && i < q->live.n; i++) {
       const lr_netif_t *f = &q->live.ifs[i];
       if (!has_v6lo(&q->live, f) || (table && table != 255) || (oif && f->index != oif)) continue;
       put_route6lo(&q->b, f, NLM_F_MULTI_ | filt, seq, portid_of(q));
@@ -1087,6 +1149,9 @@ static long new_link_ns(rq_t *q, int type, int nlflags, const uint8_t *body, siz
   if (li) idata = attr_find(li, lil, IFLA_INFO_DATA_, &idl);
   const uint8_t *mp = attr_find(at, al, IFLA_MTU_, &n);
   const int mtu = mp && n >= 4 ? (int)rd32(mp) : 0;
+  const uint8_t *mstp = attr_find(at, al, IFLA_MASTER_, &n);
+  const int has_master = mstp && n >= 4;
+  const int master = has_master ? (int)rd32(mstp) : 0;
   const uint8_t *hw = attr_find(at, al, IFLA_ADDRESS_, &n);
   if (hw && n != 6) hw = NULL;
   const uint32_t fl = rd32(body + 8), ch = rd32(body + 12);
@@ -1100,7 +1165,10 @@ static long new_link_ns(rq_t *q, int type, int nlflags, const uint8_t *body, siz
       e = -LX_ENODEV;
       goto out;
     }
-    if (strcmp(kind, "veth")) {
+    const int is_veth = !strcmp(kind, "veth");
+    const int is_dummy = !strcmp(kind, "dummy");
+    const int is_bridge = !strcmp(kind, "bridge");
+    if (!is_veth && !is_dummy && !is_bridge) {
       *msg = "Unknown device type";
       e = -LX_EOPNOTSUPP;
       goto out;
@@ -1108,28 +1176,34 @@ static long new_link_ns(rq_t *q, int type, int nlflags, const uint8_t *body, siz
     char pname[16] = "";
     const uint8_t *phw = NULL;
     int pmtu = 0;
-    const uint8_t *pe = idata ? attr_find(idata, idl, VETH_INFO_PEER_, &n) : NULL;
-    if (pe && n >= 16) { /* VETH_INFO_PEER：一个 ifinfomsg 跟着那一头的属性 */
-      const uint8_t *pa = pe + 16;
-      const size_t pl = n - 16;
-      const uint8_t *x;
-      size_t xn;
-      if ((x = attr_find(pa, pl, IFLA_IFNAME_, &xn)) != NULL) attr_name(x, xn, pname);
-      if ((x = attr_find(pa, pl, IFLA_ADDRESS_, &xn)) != NULL && xn == 6) phw = x;
-      if ((x = attr_find(pa, pl, IFLA_MTU_, &xn)) != NULL && xn >= 4) pmtu = (int)rd32(x);
-      e = ns_attr(q, pa, pl, &pns, &has_pns);
-      if (e) goto out;
+    if (is_veth) {
+      const uint8_t *pe = idata ? attr_find(idata, idl, VETH_INFO_PEER_, &n) : NULL;
+      if (pe && n >= 16) {
+        const uint8_t *pa = pe + 16;
+        const size_t pl = n - 16;
+        const uint8_t *x;
+        size_t xn;
+        if ((x = attr_find(pa, pl, IFLA_IFNAME_, &xn)) != NULL) attr_name(x, xn, pname);
+        if ((x = attr_find(pa, pl, IFLA_ADDRESS_, &xn)) != NULL && xn == 6) phw = x;
+        if ((x = attr_find(pa, pl, IFLA_MTU_, &xn)) != NULL && xn >= 4) pmtu = (int)rd32(x);
+        e = ns_attr(q, pa, pl, &pns, &has_pns);
+        if (e) goto out;
+      }
     }
-    if ((has_ns && !tns) || (has_pns && !pns)) { /* 建在最外面那一个里：改不了 */
+    if ((has_ns && !tns) || (has_pns && !pns)) {
       e = -LX_EPERM;
       goto out;
     }
     lr_nsobj_t *dns = has_ns ? tns : q->s->ns;
-    const long ni = lr_netcfg_veth_add(dns, name, pname, has_pns ? pns : q->s->ns, hw, phw, mtu ? mtu : pmtu, seq, portid_of(q));
+    long ni;
+    if (is_veth) ni = lr_netcfg_veth_add(dns, name, pname, has_pns ? pns : q->s->ns, hw, phw, mtu ? mtu : pmtu, seq, portid_of(q));
+    else if (is_dummy) ni = lr_netcfg_dummy_add(dns, name, hw, mtu, seq, portid_of(q));
+    else ni = lr_netcfg_bridge_add(dns, name, hw, mtu, seq, portid_of(q));
     e = ni > 0 ? 0 : lx_err(ni);
-    if (ni > 0 && (fl & IFF_UP_)) { /* 建的时候就要它起来（rtnl_configure_link） */
-      const lr_nlinkset_t how = {1, NULL, 0, NULL, NULL, 0};
-      lr_netcfg_link_set(dns, (int)ni, &how, seq, portid_of(q));
+    if (ni > 0 && ((fl & IFF_UP_) || has_master)) {
+      const lr_nlinkset_t how = {(fl & IFF_UP_) ? 1 : -1, NULL, 0, NULL, NULL, 0, master, has_master};
+      const long se = lr_netcfg_link_set(dns, (int)ni, &how, seq, portid_of(q));
+      if (se && !e) e = lx_err(se);
     }
     goto out;
   }
@@ -1141,7 +1215,7 @@ static long new_link_ns(rq_t *q, int type, int nlflags, const uint8_t *body, siz
     e = -LX_EOPNOTSUPP;
     goto out;
   }
-  /* 认得的属性：名字、MTU、硬件地址、挪到别的命名空间（veth）；lo 的名字 / MTU 跟原来一样当选择用；EXT_MASK、GROUP、跟原来一样的 TXQLEN、同一种的 LINKINFO */
+  const char *fkind = f->veth == LR_IFK_DUMMY ? "dummy" : f->veth == LR_IFK_BRIDGE ? "bridge" : f->veth == LR_IFK_VETH ? "veth" : "";
   for (const uint8_t *p = at; al >= 4 && p + 4 <= at + al;) {
     uint16_t l, t;
     memcpy(&l, p, 2);
@@ -1151,17 +1225,17 @@ static long new_link_ns(rq_t *q, int type, int nlflags, const uint8_t *body, siz
     int ok = t == IFLA_EXT_MASK_ || t == IFLA_GROUP_ || (t == IFLA_TXQLEN_ && l >= 8 && rd32(p + 4) == (uint32_t)f->txq);
     if (t == IFLA_IFNAME_ || t == IFLA_ALT_IFNAME_) ok = f->veth || (strlen(f->name) + 1 == (size_t)(l - 4) && !memcmp(f->name, p + 4, l - 4u));
     if (t == IFLA_MTU_) ok = f->veth || (l >= 8 && rd32(p + 4) == (uint32_t)f->mtu);
-    if (t == IFLA_ADDRESS_ || t == IFLA_NET_NS_PID_ || t == IFLA_NET_NS_FD_) ok = f->veth;
-    if (t == IFLA_LINKINFO_) ok = f->veth && !strcmp(kind, "veth");
+    if (t == IFLA_ADDRESS_ || t == IFLA_NET_NS_PID_ || t == IFLA_NET_NS_FD_ || t == IFLA_MASTER_) ok = f->veth != 0;
+    if (t == IFLA_LINKINFO_) ok = f->veth && !strcmp(kind, fkind);
     if (!ok) {
-      e = (t == IFLA_NET_NS_PID_ || t == IFLA_NET_NS_FD_) ? -LX_EINVAL : -LX_EOPNOTSUPP; /* lo 挪不走 */
+      e = (t == IFLA_NET_NS_PID_ || t == IFLA_NET_NS_FD_) ? -LX_EINVAL : -LX_EOPNOTSUPP;
       goto out;
     }
     p += al4(l);
   }
   {
-    lr_nlinkset_t how = {-1, NULL, 0, NULL, NULL, 0};
-    if (fl || ch) { /* 内核 do_setlink：flags 跟 change 都是 0 的不动 */
+    lr_nlinkset_t how = {-1, NULL, 0, NULL, NULL, 0, master, has_master};
+    if (fl || ch) {
       const uint32_t want = ch ? ((fl & ch) | ((uint32_t)f->flags & ~ch)) : fl;
       how.up = (want & IFF_UP_) != 0;
       if (how.up == (if_up(f) != 0)) how.up = -1;
@@ -1170,7 +1244,7 @@ static long new_link_ns(rq_t *q, int type, int nlflags, const uint8_t *body, siz
     if (f->veth && mtu && mtu != f->mtu) how.mtu = mtu;
     if (f->veth && hw) how.hw = hw;
     if (has_ns) how.move = 1, how.to = tns;
-    if (how.up < 0 && !how.name && !how.mtu && !how.hw && !how.move) goto out;
+    if (how.up < 0 && !how.name && !how.mtu && !how.hw && !how.move && !how.has_master) goto out;
     e = lx_err(lr_netcfg_link_set(q->s->ns, f->index, &how, seq, portid_of(q)));
   }
 out:
@@ -1193,15 +1267,33 @@ static long del_link_ns(rq_t *q, const uint8_t *body, size_t bl, uint32_t seq) {
 }
 static long addr_ns(rq_t *q, int type, int nlflags, const uint8_t *body, size_t bl, uint32_t seq) {
   if (bl < 8) return -LX_EINVAL;
-  if (body[0] != AF_INET_) return -LX_EOPNOTSUPP; /* v6 的地址不做 */
   const uint8_t *at = body + 8;
   const size_t al = bl - 8;
+  size_t n;
+  const uint8_t *p;
+  if (body[0] == AF_INET6_) {
+    lr_naddr6_t a6;
+    memset(&a6, 0, sizeof a6);
+    a6.plen = body[1];
+    a6.flags = body[2];
+    a6.scope = body[3];
+    memcpy(&a6.ifindex, body + 4, 4);
+    int has_addr = 0;
+    if ((p = attr_find(at, al, IFA_LOCAL_, &n)) != NULL && n >= 16) memcpy(a6.addr, p, 16), has_addr = 1;
+    else if ((p = attr_find(at, al, IFA_ADDRESS_, &n)) != NULL && n >= 16) memcpy(a6.addr, p, 16), has_addr = 1;
+    if ((p = attr_find(at, al, IFA_FLAGS_, &n)) != NULL && n >= 4) a6.flags = (uint8_t)rd32(p);
+    if ((p = attr_find(at, al, IFA_PROTO_, &n)) != NULL && n >= 1) a6.proto = p[0];
+    if (!has_addr || a6.plen > 128) return -LX_EINVAL;
+    const long e = type == RTM_NEWADDR_ ? lr_netcfg_addr6_add(q->s->ns, &a6, nlflags, seq, portid_of(q))
+                                        : lr_netcfg_addr6_del(q->s->ns, &a6, seq, portid_of(q));
+    live_refresh(q);
+    return lx_err(e);
+  }
+  if (body[0] != AF_INET_) return -LX_EOPNOTSUPP;
   lr_naddr_t a;
   memset(&a, 0, sizeof a);
   a.plen = body[1], a.flags = body[2], a.scope = body[3];
   memcpy(&a.ifindex, body + 4, 4);
-  size_t n;
-  const uint8_t *p;
   int has_local = 0, has_addr = 0;
   if ((p = attr_find(at, al, IFA_LOCAL_, &n)) != NULL && n >= 4) a.local = be32v(p), has_local = 1;
   if ((p = attr_find(at, al, IFA_ADDRESS_, &n)) != NULL && n >= 4) a.address = be32v(p), has_addr = 1;
@@ -1221,18 +1313,38 @@ static long addr_ns(rq_t *q, int type, int nlflags, const uint8_t *body, size_t 
 }
 static long route_ns(rq_t *q, int type, int nlflags, const uint8_t *body, size_t bl, uint32_t seq) {
   if (bl < 12) return -LX_EINVAL;
-  if (body[0] != AF_INET_) return -LX_EOPNOTSUPP; /* v6 的路由不做 */
   const uint8_t *at = body + 12;
   const size_t al = bl - 12;
-  lr_nroute_t r;
-  memset(&r, 0, sizeof r);
-  r.dlen = body[1], r.table = body[4], r.proto = body[5], r.scope = body[6], r.type = body[7];
-  if (r.dlen > 32) return -LX_EINVAL;
   static const int no[] = {RTA_MULTIPATH_, RTA_VIA_, RTA_ENCAP_, RTA_ENCAP_TYPE_, RTA_NH_ID_};
   size_t n;
   const uint8_t *p;
   for (int i = 0; i < 5; i++)
     if (attr_find(at, al, no[i], &n)) return -LX_EOPNOTSUPP;
+  if (body[0] == AF_INET6_) {
+    lr_nroute6_t r6;
+    memset(&r6, 0, sizeof r6);
+    r6.dlen = body[1], r6.table = body[4], r6.proto = body[5], r6.scope = body[6], r6.type = body[7];
+    if (r6.dlen > 128) return -LX_EINVAL;
+    if ((p = attr_find(at, al, RTA_DST_, &n)) != NULL && n >= 16) memcpy(r6.dst, p, 16);
+    if ((p = attr_find(at, al, RTA_OIF_, &n)) != NULL && n >= 4) r6.oif = (int)rd32(p);
+    if ((p = attr_find(at, al, RTA_GATEWAY_, &n)) != NULL && n >= 16) memcpy(r6.gw, p, 16), r6.has_gw = 1;
+    if ((p = attr_find(at, al, RTA_PREFSRC_, &n)) != NULL && n >= 16) memcpy(r6.prefsrc, p, 16), r6.has_prefsrc = 1;
+    if ((p = attr_find(at, al, RTA_PRIORITY_, &n)) != NULL && n >= 4) r6.prio = rd32(p);
+    if ((p = attr_find(at, al, RTA_TABLE_, &n)) != NULL && n >= 4) {
+      const uint32_t t = rd32(p);
+      if (t > 255) return -LX_EOPNOTSUPP;
+      r6.table = (uint8_t)t;
+    }
+    if (r6.oif && !if_by_index(&q->live, r6.oif)) return -LX_ENODEV;
+    const long e = type == RTM_NEWROUTE_ ? lr_netcfg_route6_add(q->s->ns, &r6, nlflags, seq, portid_of(q))
+                                         : lr_netcfg_route6_del(q->s->ns, &r6, seq, portid_of(q));
+    return lx_err(e);
+  }
+  if (body[0] != AF_INET_) return -LX_EOPNOTSUPP;
+  lr_nroute_t r;
+  memset(&r, 0, sizeof r);
+  r.dlen = body[1], r.table = body[4], r.proto = body[5], r.scope = body[6], r.type = body[7];
+  if (r.dlen > 32) return -LX_EINVAL;
   if ((p = attr_find(at, al, RTA_DST_, &n)) != NULL && n >= 4) r.dst = be32v(p);
   if ((p = attr_find(at, al, RTA_OIF_, &n)) != NULL && n >= 4) r.oif = (int)rd32(p);
   if ((p = attr_find(at, al, RTA_GATEWAY_, &n)) != NULL && n >= 4) r.gw = be32v(p);
@@ -1247,14 +1359,28 @@ static long route_ns(rq_t *q, int type, int nlflags, const uint8_t *body, size_t
   const long e = type == RTM_NEWROUTE_ ? lr_netcfg_route_add(q->s->ns, &r, nlflags, seq, portid_of(q)) : lr_netcfg_route_del(q->s->ns, &r, seq, portid_of(q));
   return lx_err(e);
 }
-/* RTM_GETADDR（不是 dump）：v4 没有（EOPNOTSUPP）；v6 要带地址 */
+/* RTM_GETADDR (non-dump): IPv6 only. */
 static long get_addr(rq_t *q, int fam, const uint8_t *body, size_t bl, uint32_t seq) {
   if (fam != AF_INET6_ || !q->live.v6) return -LX_EOPNOTSUPP;
   if (bl < 8) return -LX_EINVAL;
   size_t n;
   const uint8_t *a = attr_find(body + 8, bl - 8, IFA_ADDRESS_, &n);
-  if (!a) a = attr_find(body + 8, bl - 8, 2, &n);
+  if (!a) a = attr_find(body + 8, bl - 8, IFA_LOCAL_, &n);
   if (!a || n < 16) return -LX_EINVAL;
+  if (q->s->ns) {
+    int32_t ifidx = 0;
+    memcpy(&ifidx, body + 4, 4);
+    lr_naddr6_t a6[128];
+    const size_t n6 = lr_netcfg_addrs6(q->s->ns, a6, 128);
+    for (size_t i = 0; i < n6 && i < 128; i++) {
+      if (!memcmp(a6[i].addr, a, 16) && (!ifidx || a6[i].ifindex == ifidx)) {
+        put_naddr6(&q->b, &a6[i], RTM_NEWADDR_, 0, seq, portid_of(q));
+        flush(q);
+        return 0;
+      }
+    }
+    return -LX_EADDRNOTAVAIL;
+  }
   for (int i = 0; i < q->live.n; i++)
     if (has_v6lo(&q->live, &q->live.ifs[i]) && !memcmp(a, V6LO, 16)) {
       put_addr6lo(&q->b, &q->live, &q->live.ifs[i], 0, seq, portid_of(q));
@@ -1263,11 +1389,33 @@ static long get_addr(rq_t *q, int fam, const uint8_t *body, size_t bl, uint32_t 
     }
   return -LX_EADDRNOTAVAIL;
 }
-/* RTM_GETROUTE（不是 dump：`ip route get`）。v6 只有 ::1（lo 起着） */
+/* RTM_GETROUTE (non-dump) for IPv6. */
 static long get_route6(rq_t *q, const uint8_t *body, size_t bl, uint32_t seq) {
   if (bl < 12) return -LX_EINVAL;
   size_t n;
   const uint8_t *a = attr_find(body + 12, bl - 12, RTA_DST_, &n);
+  if (q->s->ns) {
+    uint8_t dst[16];
+    memset(dst, 0, sizeof dst);
+    if (a && n >= 16) memcpy(dst, a, 16);
+    lr_nroute6_t r;
+    const long e = lr_netcfg_lookup6(q->s->ns, dst, &r);
+    if (e) return lx_err(e);
+    const size_t at = nb_msg(&q->b, RTM_NEWROUTE_, 0, seq, portid_of(q));
+    const uint8_t rt[12] = {AF_INET6_, 128, 0, 0, r.table, r.proto, r.scope, r.type};
+    nb_raw(&q->b, rt, sizeof rt);
+    nb_u32(&q->b, RTA_TABLE_, r.table);
+    nb_attr(&q->b, RTA_DST_, dst, 16);
+    if (r.has_prefsrc) nb_attr(&q->b, RTA_PREFSRC_, r.prefsrc, 16);
+    if (r.has_gw) nb_attr(&q->b, RTA_GATEWAY_, r.gw, 16);
+    if (r.oif) nb_u32(&q->b, RTA_OIF_, (uint32_t)r.oif);
+    nb_u32(&q->b, RTA_PRIORITY_, r.prio);
+    nb_zero(&q->b, RTA_CACHEINFO_, 32);
+    nb_u8(&q->b, RTA_PREF_, 0);
+    nb_end(&q->b, at);
+    flush(q);
+    return 0;
+  }
   const lr_netif_t *lo = NULL;
   for (int i = 0; i < q->live.n && !lo; i++)
     if (has_v6lo(&q->live, &q->live.ifs[i])) lo = &q->live.ifs[i];
@@ -1438,6 +1586,9 @@ void lr_rtnl_deliver(void) {
           const uint16_t t = (uint16_t)e->type;
           memcpy(b.p + 4, &t, 2);
         }
+      } else if (e->is_v6) {
+        if (e->group == 9) put_naddr6(&b, &e->addr6, e->type, 0, e->seq, e->pid);
+        else put_nroute6(&b, &e->rt6, e->type, 0, e->seq, e->pid);
       } else if (e->group == 1) {
         put_link_t(&b, &e->link, e->type, 0, e->seq, e->pid, e->change);
       } else if (e->group == 5) {

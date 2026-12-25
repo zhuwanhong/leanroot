@@ -45,11 +45,24 @@ void lr_config_free(lr_config_t *cfg);
 /* Set the guest root filesystem path (required). Returns 0 or -errno. */
 int lr_config_set_rootfs(lr_config_t *cfg, const char *rootfs);
 
+/* Bind mount option flags for lr_config_add_bind_flags(). */
+#define LR_BIND_NO_DEREF (1u << 0)
+#define LR_BIND_READONLY (1u << 1)
+
 /* Add a bind mount from host_path to guest_path (if guest_path is NULL, uses host_path).
  * If no_deref is non-zero, do not dereference a trailing symlink at guest_path.
  * Returns 0 or -errno. */
 int lr_config_add_bind(lr_config_t *cfg, const char *host_path,
                        const char *guest_path, int no_deref);
+
+/* Add a bind mount with option flags (bitwise OR of LR_BIND_*).
+ * If guest_path is NULL or empty, uses host_path. Returns 0 or -errno. */
+int lr_config_add_bind_flags(lr_config_t *cfg, const char *host_path,
+                             const char *guest_path, unsigned flags);
+
+/* Append the standard host system bind mounts (/dev, /proc, /sys).
+ * Returns 0 or -errno. */
+int lr_config_add_system_binds(lr_config_t *cfg);
 
 /* Set the initial guest working directory (defaults to "/"). */
 int lr_config_set_cwd(lr_config_t *cfg, const char *cwd);
@@ -60,8 +73,17 @@ void lr_config_set_fake_id(lr_config_t *cfg, unsigned uid, unsigned gid);
 /* Enable or disable link2symlink emulation (for filesystems without hard links). */
 void lr_config_set_link2symlink(lr_config_t *cfg, int enabled);
 
-/* Override the kernel release reported by uname(2) and /proc/sys/kernel/osrelease. */
+/* Override the kernel release reported by uname(2), /proc/sys/kernel/osrelease,
+ * and /proc/version. */
 int lr_config_set_kernel_release(lr_config_t *cfg, const char *release);
+
+/* Set the user-mode emulator command (e.g. "qemu-aarch64-static") used to run
+ * foreign-architecture ELF binaries. Pass NULL to disable. */
+int lr_config_set_qemu(lr_config_t *cfg, const char *qemu_cmd);
+
+/* Set the Unix domain socket path of an IPC/UTS sidecar daemon started with
+ * "leanroot --ipc-daemon <socket>". Pass NULL to disable. */
+int lr_config_set_ipc_socket(lr_config_t *cfg, const char *socket_path);
 
 /* Set the host path to leanroot-loader (required on Android W^X environments). */
 int lr_config_set_loader(lr_config_t *cfg, const char *loader_path);

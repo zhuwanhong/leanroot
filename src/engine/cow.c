@@ -189,7 +189,7 @@ static int adopt_lock(const lr_cow_t *c) { return lock_file(c, ".adopt.lock", LO
 #define RENAME_EXCHANGE (1 << 1)
 #endif
 #ifndef __NR_renameat2
-#if defined(__aarch64__)
+#if defined(__aarch64__) || (defined(__riscv) && (__riscv_xlen == 64))
 #define __NR_renameat2 276
 #elif defined(__x86_64__)
 #define __NR_renameat2 316

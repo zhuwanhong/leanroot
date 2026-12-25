@@ -10,6 +10,8 @@
 #define LR_AUDIT_ARCH (183u | 0x80000000u | 0x40000000u) /* EM_AARCH64|64BIT|LE */
 #elif defined(__x86_64__)
 #define LR_AUDIT_ARCH (62u | 0x80000000u | 0x40000000u) /* EM_X86_64|64BIT|LE */
+#elif defined(__riscv) && (__riscv_xlen == 64)
+#define LR_AUDIT_ARCH (243u | 0x80000000u | 0x40000000u) /* EM_RISCV|64BIT|LE */
 #endif
 
 /* 总是要拦的号：路径翻译（入口改参数）+ clone 族（ptrace 事件不能原生跑掉）
@@ -37,6 +39,9 @@ static const int traced_always[] = {
     __NR_mknodat,
     __NR_fchmodat,
     __NR_fchmod, /* 假 root 下 EPERM 要在出口改成 0 */
+#ifdef __NR_fchown
+    __NR_fchown, /* enforce -EROFS on read-only binds when fake_root is disabled */
+#endif
     __NR_fchownat,
     __NR_renameat,
     __NR_renameat2,
@@ -125,7 +130,8 @@ static const int traced_always[] = {
     __NR_umount2,
     __NR_chroot,
     __NR_pivot_root,
-    428, 429, 430, 431, 432, 433, 442, 467, /* 新的挂载 API：open_tree move_mount fsopen fsconfig fsmount fspick mount_setattr open_tree_attr */
+    428, 429, 430, 431, 432, 433, 442, 467, /* New mount API syscalls */
+    457, 458, /* statmount, listmount */
     /* Unix socket 的路径：入口翻 sockaddr（bind / connect）、出口换回（getsockname / getpeername） */
     __NR_bind,
     __NR_connect,
@@ -151,6 +157,12 @@ static const int traced_always[] = {
 #endif
     463, 464, 465, 466, /* setxattrat getxattrat listxattrat removexattrat（Linux 6.13） */
     468, 469,           /* file_getattr file_setattr（Linux 6.17） */
+    /* Nested guest ptrace and wait multiplexing */
+    __NR_ptrace,
+#ifdef __NR_wait4
+    __NR_wait4,
+#endif
+    __NR_waitid,
     /* 进程/线程的诞生必须走 ptrace 事件，不许原生跑掉。clone3 不在这张表里：它在 errno_nosys 里（内核直接回 ENOSYS） */
     __NR_clone,
 #ifdef __NR_fork
@@ -285,7 +297,6 @@ static const int trace_fakeroot_id[] = {
     __NR_rt_tgsigqueueinfo,
     424, /* pidfd_send_signal */
     __NR_seccomp, /* 装过滤器：没设 no_new_privs、又没有 CAP_SYS_ADMIN 的 EACCES（宿主那一位一直开着） */
-    __NR_waitid,  /* siginfo 的 si_uid 换成孩子的假身份（宿主上是 App 那一个 uid） */
     __NR_signalfd4, /* 记下 signalfd 的号、替它装一层「读它才停」的过滤器（读出来的 ssi_uid / ssi_pid 要翻） */
     __NR_rt_sigtimedwait, /* sigwaitinfo / sigtimedwait：收到的那一个的 si_uid / si_pid 要翻、tracer 替发的换回真发件人 */
     __NR_listen,     /* SO_PEERCRED 报 listen / socketpair 那一刻的身份：出口拍快照（connect 本来就停） */
