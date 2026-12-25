@@ -1,0 +1,10 @@
+C1 拨钟之前 read=EAGAIN ticks=0 停掉的 read=EAGAIN
+等拨钟
+C2 拨了以后 poll=1 可读=yes
+C3 读的那个 ticks=1 read=ECANCELED 再读=EAGAIN 还设着=yes
+C4 SET_TICKS 5=ECANCELED 然后 read=1 次 再 SET_TICKS 5=ok read=5 次
+C5 重新 settime=ECANCELED 设上了没有=yes ticks=0 read=EAGAIN 再 settime=ok
+C6 没带 CANCEL_ON_SET 的 ticks=0 read=EAGAIN 单调钟的 ticks=0 read=EAGAIN 相对的 ticks=0 read=EAGAIN
+C7 停掉的 ticks=1 read=ECANCELED 再读=EAGAIN
+C8 阻塞着读的那个=ECANCELED
+完

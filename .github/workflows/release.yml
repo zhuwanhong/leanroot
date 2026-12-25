@@ -1,0 +1,36 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Linux x86_64 binaries
+        run: |
+          make all
+          mkdir -p dist/linux-x86_64
+          cp build/leanroot build/leanroot-loader build/libleanroot.a build/libleanrootcore.a dist/linux-x86_64/
+          cp -r include dist/linux-x86_64/
+          tar -czf "dist/leanroot-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" -C dist/linux-x86_64 .
+          rm -rf dist/linux-x86_64
+      - name: Build Android NDK binaries
+        run: |
+          bash android/build-ndk.sh --out-dir out
+          bash android/build-ndk.sh --verify out/manifest.json
+          cp out/manifest.json "dist/leanroot-${GITHUB_REF_NAME}-android-manifest.json"
+          tar -czf "dist/leanroot-${GITHUB_REF_NAME}-android-jniLibs.tar.gz" -C out arm64-v8a x86_64 manifest.json
+      - name: Compute SHA256SUMS
+        run: |
+          (cd dist && sha256sum * > SHA256SUMS)
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* --generate-notes

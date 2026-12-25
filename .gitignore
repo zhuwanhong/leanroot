@@ -1,0 +1,10 @@
+build/
+build-*/
+out/
+android/aar/.gradle/
+android/aar/build/
+android/aar/local.properties
+*.o
+*.a
+*.so
+.DS_Store

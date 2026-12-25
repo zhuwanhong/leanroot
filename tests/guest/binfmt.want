@@ -1,0 +1,137 @@
+== sh
+sh: 0=</bf/sh.sh>
+arg=<x y>
+arg=<z>
+rc=0
+== env
+sh: 0=</bf/env.sh>
+arg=<q>
+rc=0
+== link
+sh: 0=</bf/link>
+arg=<via-link>
+rc=0
+== rel
+sh: 0=<./sh.sh>
+arg=<rel>
+rc=0
+== opt
+argv[0]=</bf/showargs>
+argv[1]=<-x  y>
+argv[2]=</bf/opt.sh>
+argv[3]=<a>
+exe=</bf/showargs>
+cmdline=</bf/showargs|-x  y|/bf/opt.sh|a|>
+rc=0
+== tab
+argv[0]=</bf/showargs>
+argv[1]=<z>
+argv[2]=</bf/tab.sh>
+exe=</bf/showargs>
+cmdline=</bf/showargs|z|/bf/tab.sh|>
+rc=0
+== emptyarg
+argv[0]=</bf/showargs>
+argv[1]=<>
+argv[2]=</bf/emptyarg.sh>
+exe=</bf/showargs>
+cmdline=</bf/showargs||/bf/emptyarg.sh|>
+rc=0
+== nest
+argv[0]=</bf/showargs>
+argv[1]=<b2>
+argv[2]=</bf/nest2>
+argv[3]=<a1>
+argv[4]=</bf/nest1>
+argv[5]=<n>
+exe=</bf/showargs>
+cmdline=</bf/showargs|b2|/bf/nest2|a1|/bf/nest1|n|>
+rc=0
+== deep5
+argv[0]=</bf/showargs>
+argv[1]=</bf/d5_5>
+argv[2]=</bf/d5_4>
+argv[3]=</bf/d5_3>
+argv[4]=</bf/d5_2>
+argv[5]=</bf/d5_1>
+exe=</bf/showargs>
+cmdline=</bf/showargs|/bf/d5_5|/bf/d5_4|/bf/d5_3|/bf/d5_2|/bf/d5_1|>
+rc=0
+== deep6
+leanroot error: execve("/bf/d6_1"): Too many levels of symbolic links
+rc=126
+== deep6-noint
+leanroot error: execve("/bf/e6_1"): No such file or directory
+rc=127
+== relint
+argv[0]=<showargs>
+argv[1]=<rel>
+argv[2]=</bf/relint.sh>
+exe=</bf/showargs>
+cmdline=<showargs|rel|/bf/relint.sh|>
+rc=0
+== longpath
+argv[0]=</bf/././././././././././././././././././././././././././././././././././././././././././././././././././././././././././././././././././././././showargs>
+argv[1]=</bf/longpath.sh>
+exe=</bf/showargs>
+cmdline=</bf/././././././././././././././././././././././././././././././././././././././././././././././././././././././././././././././././././././././showargs|/bf/longpath.sh|>
+rc=0
+== longarg
+argv[0]=</bf/showargs>
+argv[1]=<AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA>
+argv[2]=</bf/longarg.sh>
+exe=</bf/showargs>
+cmdline=</bf/showargs|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/bf/longarg.sh|>
+rc=0
+== longint
+leanroot error: execve("/bf/longint.sh"): Exec format error
+rc=126
+== noint
+leanroot error: execve("/bf/noint.sh"): No such file or directory
+rc=127
+== crlf
+leanroot error: execve("/bf/crlf.sh"): No such file or directory
+rc=127
+== crarg
+argv[0]=</bf/showargs>
+argv[1]=<a\x0d>
+argv[2]=</bf/crarg.sh>
+exe=</bf/showargs>
+cmdline=</bf/showargs|a\x0d|/bf/crarg.sh|>
+rc=0
+== intnx
+leanroot error: execve("/bf/intnx.sh"): Permission denied
+rc=126
+== intdir
+leanroot error: execve("/bf/intdir.sh"): Permission denied
+rc=126
+== intnotdir
+leanroot error: execve("/bf/intnotdir.sh"): Not a directory
+rc=126
+== intdata
+leanroot error: execve("/bf/intdata.sh"): Exec format error
+rc=126
+== blank
+leanroot error: execve("/bf/blank.sh"): Exec format error
+rc=126
+== nulint
+leanroot error: execve("/bf/nulint.sh"): Permission denied
+rc=126
+== noshebang
+leanroot error: execve("/bf/plain.sh"): Exec format error
+rc=126
+== nox
+leanroot error: execve("/bf/nox.sh"): Permission denied
+rc=126
+== fifo
+leanroot error: execve("/bf/fifo"): Permission denied
+rc=126
+== intfifo
+leanroot error: execve("/bf/intfifo.sh"): Permission denied
+rc=126
+== dir
+leanroot error: execve("/bf"): Permission denied
+rc=126
+== missing
+leanroot error: execve("/bf/missing"): No such file or directory
+rc=127

@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unit-linux:
+    name: Build & Unit (${{ matrix.cc }})
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make all & test
+        run: make CC=${{ matrix.cc }} all test
+      - name: CMake & CTest
+        run: |
+          CC=${{ matrix.cc }} cmake -B build-cmake
+          cmake --build build-cmake
+          ctest --test-dir build-cmake --output-on-failure
+
+  core-macos:
+    name: Core Library (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: CMake core-only & CTest
+        run: |
+          cmake -B build-mac -DLEANROOT_BUILD_CLI=OFF
+          cmake --build build-mac
+          ctest --test-dir build-mac --output-on-failure
+
+  host-integration:
+    name: Host Integration (${{ matrix.mode }})
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        mode: ["1", "0"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run host integration tests
+        env:
+          LEANROOT_SECCOMP: ${{ matrix.mode }}
+        run: sudo -E env PATH="$PATH" node --test tests/host/leanroot-host.test.mjs
+
+  qemu-arm64:
+    name: QEMU arm64 (${{ matrix.flavor }})
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        flavor: [k16, k4]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU & arm64 cross toolchain
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-arm gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio xz-utils
+      - name: Run QEMU verification
+        run: |
+          set -euo pipefail
+          out="$(bash tests/qemu/run.sh ${{ matrix.flavor }})"
+          echo "$out"
+          ! echo "$out" | grep -qE "DIFF ->|: FAIL ->"
+
+  android-ndk:
+    name: Android NDK Reproducible Build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & verify byte-for-byte
+        run: |
+          bash android/build-ndk.sh --out-dir out
+          bash android/build-ndk.sh --verify out/manifest.json
+          readelf -l out/arm64-v8a/libleanroot.so out/arm64-v8a/libleanroot-loader.so
