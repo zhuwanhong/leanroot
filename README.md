@@ -64,6 +64,10 @@ bash tests/qemu/run.sh k4    # 4 KB page Debian arm64 kernel
 - [Android Integration](docs/ANDROID.md)
 - [Security Notes](docs/SECURITY.md)
 
+## Contributing
+
+Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for the pull request workflow, local test commands, clean-room boundary (not derived from PRoot), and **Apache-2.0 OR MIT** dual-licensing terms.
+
 ## License
 
 Licensed under either of:

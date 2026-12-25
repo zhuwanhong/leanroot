@@ -44,6 +44,10 @@ bash tests/qemu/run.sh k4
 
 优先读取 `LEANROOT_*`，未设置时兼容回退 `PROOT_*`：`LEANROOT_LOADER`、`LEANROOT_TMP_DIR`、`LEANROOT_L2S_DIR`、`LEANROOT_VERBOSE`、`LEANROOT_SECCOMP`、`LEANROOT_NETLINK`。
 
+## 参与贡献
+
+欢迎提交 PR：请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)（英文），了解提 PR 流程、本地测试命令、clean-room 边界（不衍生自 PRoot）及 **Apache-2.0 OR MIT** 双许可要求。
+
 ## 许可证
 
 可选以下任一协议使用：
