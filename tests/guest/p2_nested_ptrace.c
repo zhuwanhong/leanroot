@@ -80,6 +80,24 @@ static void set_ret(struct user_regs_struct *r, long v) {
 #endif
 }
 
+static int gp_getregs(pid_t pid, struct user_regs_struct *r) {
+#if defined(__x86_64__) && defined(PTRACE_GETREGS)
+  return (int)ptrace(PTRACE_GETREGS, pid, NULL, r);
+#else
+  struct iovec iov = { r, sizeof *r };
+  return (int)ptrace(PTRACE_GETREGSET, pid, (void *)(long)NT_PRSTATUS, &iov);
+#endif
+}
+
+static int gp_setregs(pid_t pid, const struct user_regs_struct *r) {
+#if defined(__x86_64__) && defined(PTRACE_SETREGS)
+  return (int)ptrace(PTRACE_SETREGS, pid, NULL, (void *)r);
+#else
+  struct iovec iov = { (void *)r, sizeof *r };
+  return (int)ptrace(PTRACE_SETREGSET, pid, (void *)(long)NT_PRSTATUS, &iov);
+#endif
+}
+
 static void test_auxv_and_untraced_status(void) {
   int fd = open("/proc/self/auxv", O_RDONLY);
   check(fd >= 0, "open /proc/self/auxv");
@@ -148,7 +166,7 @@ static void test_traceme_syscall_regs_mem(void) {
     if (sig != (SIGTRAP | 0x80)) continue;
     struct user_regs_struct regs;
     memset(&regs, 0, sizeof regs);
-    if (ptrace(PTRACE_GETREGS, child, NULL, &regs) != 0) break;
+    if (gp_getregs(child, &regs) != 0) break;
     if (!in_sc) {
       in_sc = 1;
       cur_nr = get_nr(&regs);
@@ -178,7 +196,7 @@ static void test_traceme_syscall_regs_mem(void) {
         saw_getpid_exit = (rsz == 33 && info[0] == 2 && irval == (int64_t)child &&
                            get_ret(&regs) == (long)child);
         set_ret(&regs, 31337);
-        check(ptrace(PTRACE_SETREGS, child, NULL, &regs) == 0, "SETREGS tampers getpid return");
+        check(gp_setregs(child, &regs) == 0, "SETREGS tampers getpid return");
       }
     }
   }
