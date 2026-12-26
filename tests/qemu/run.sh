@@ -44,8 +44,8 @@ trap 'rm -rf "${W:?}"' EXIT
 
 mkdir -p "$W/kern" "$W/root/mods"
 (cd "$W/kern" && ar x "$CACHE/$KDEB" && tar xf data.tar.* ./boot && mv boot/vmlinuz-* vmlinuz)
-(cd "$W/kern" && tar xf data.tar.* --wildcards './usr/lib/modules/*/kernel/net/ipv4/*_diag.ko.xz' './usr/lib/modules/*/kernel/net/unix/unix_diag.ko.xz' './usr/lib/modules/*/kernel/drivers/net/veth.ko.xz')
-for m in inet_diag tcp_diag udp_diag unix_diag veth; do
+(cd "$W/kern" && tar xf data.tar.* --wildcards './usr/lib/modules/*/kernel/net/ipv4/*_diag.ko.xz' './usr/lib/modules/*/kernel/net/unix/unix_diag.ko.xz' './usr/lib/modules/*/kernel/drivers/net/veth.ko.xz' './usr/lib/modules/*/kernel/drivers/net/dummy.ko.xz')
+for m in inet_diag tcp_diag udp_diag unix_diag veth dummy; do
   f="$(find "$W/kern/usr/lib/modules" -name "$m.ko.xz" | head -1)"
   if [ -n "$f" ]; then xz -dc "$f" > "$W/root/mods/$m.ko"; fi
 done
@@ -96,9 +96,11 @@ chmod 1777 /lr/rootfs/dev/shm /lr/rootfs/tmp
 chown -R 65534:65534 /lr/rootfs/probe
 ifconfig lo up 2>/dev/null || ip link set lo up 2>/dev/null
 for m in inet_diag tcp_diag udp_diag unix_diag veth; do [ -f /mods/$m.ko ] && insmod /mods/$m.ko 2>/dev/null; done
+[ -f /mods/dummy.ko ] && insmod /mods/dummy.ko numdummies=0 2>/dev/null
 echo "@@ kernel $(uname -r) $(uname -m)"
 echo "@@ modules sock_diag: $(for m in inet_diag tcp_diag udp_diag unix_diag; do [ -d /sys/module/$m ] && printf '%s ' $m; done)"
 echo "@@ modules veth: $([ -d /sys/module/veth ] && echo veth)"
+echo "@@ modules dummy: $([ -d /sys/module/dummy ] && echo dummy)"
 sh /lr/tests.sh 2>&1
 echo "@@ DONE"
 poweroff -f
